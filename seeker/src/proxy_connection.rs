@@ -15,6 +15,7 @@ pub fn next_connection_id() -> u64 {
 
 const DEAD_CONNECTION_RETENTION: Duration = Duration::from_secs(30 * 60);
 const CONNECTION_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DATABASE_VACUUM_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Periodically remove closed connection history after its retention window.
 ///
@@ -35,6 +36,27 @@ pub fn spawn_connection_cleanup_task() -> JoinHandle<()> {
                 Store::global().clear_dead_connections(DEAD_CONNECTION_RETENTION.as_secs())
             {
                 tracing::error!(?error, "Failed to clean up closed connections");
+            }
+        }
+    })
+}
+
+/// Periodically compact the SQLite database while the proxy is running.
+pub fn spawn_database_vacuum_task() -> JoinHandle<()> {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(DATABASE_VACUUM_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // Avoid doing a full VACUUM immediately after startup. Store::new
+        // already migrates the database to auto_vacuum=INCREMENTAL.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let result = tokio::task::spawn_blocking(|| store::Store::global().vacuum()).await;
+            match result {
+                Ok(Ok(())) => tracing::info!("SQLite database vacuum completed"),
+                Ok(Err(error)) => tracing::error!(?error, "Failed to vacuum SQLite database"),
+                Err(error) => tracing::error!(?error, "SQLite vacuum task failed"),
             }
         }
     })

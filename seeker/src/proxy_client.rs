@@ -3,7 +3,7 @@ use crate::dns_client::DnsClient;
 use crate::icmp_relay::IcmpRelay;
 use crate::network_monitor::spawn_network_monitor;
 use crate::probe_connectivity::ProbeConnectivity;
-use crate::proxy_connection::spawn_connection_cleanup_task;
+use crate::proxy_connection::{spawn_connection_cleanup_task, spawn_database_vacuum_task};
 use crate::relay_tcp_stream::relay_tcp_stream;
 use crate::relay_udp_socket::relay_udp_socket;
 use crate::server_chooser::{CandidateUdpSocket, ServerChooser};
@@ -37,6 +37,7 @@ struct BackgroundTasks {
     dns: JoinHandle<Result<()>>,
     chooser: JoinHandle<Result<()>>,
     connection_cleanup: JoinHandle<()>,
+    database_vacuum: JoinHandle<()>,
     network_change_rx: mpsc::UnboundedReceiver<()>,
 }
 
@@ -70,6 +71,7 @@ impl ProxyClient {
 
         spawn_remote_config_refresher(config.clone(), server_chooser.clone());
         let connection_cleanup = spawn_connection_cleanup_task();
+        let database_vacuum = spawn_database_vacuum_task();
 
         let (network_change_tx, network_change_rx) = mpsc::unbounded_channel();
         spawn_network_monitor(network_change_tx);
@@ -89,6 +91,7 @@ impl ProxyClient {
                 dns: dns_handle,
                 chooser: chooser_handle,
                 connection_cleanup,
+                database_vacuum,
                 network_change_rx,
             }),
             icmp_relay,
@@ -203,6 +206,7 @@ impl ProxyClient {
             r = wait_for_result_handle(tasks.dns, "DNS server") => r,
             r = wait_for_handle(tasks.nat, "NAT") => r,
             r = wait_for_handle(Some(tasks.connection_cleanup), "connection cleanup") => r,
+            r = wait_for_handle(Some(tasks.database_vacuum), "database vacuum") => r,
             _ = network_change_task => {
                 Err(Error::other("network change handler stopped unexpectedly"))
             }

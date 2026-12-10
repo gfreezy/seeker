@@ -41,6 +41,7 @@ impl Store {
     const TABLE_HOST_IP: &'static str = "host_ip";
     const TABLE_REMOTE_CONFIG_CACHE: &'static str = "remote_config_cache";
     const TABLE_CONNECTIONS: &'static str = "connections";
+    const AUTO_VACUUM_MODE: &'static str = "INCREMENTAL";
 
     pub fn setup_global(path: impl AsRef<Path>, initial_ip: Ipv4Addr) {
         let _ = INSTANCE.get_or_init(|| Store::new(path, initial_ip).expect("init store"));
@@ -68,6 +69,7 @@ impl Store {
                 Connection::open(&path)?
             }
         };
+        Self::configure_auto_vacuum(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .expect("set journal_mode");
         conn.pragma_update(None, "synchronous", "off")
@@ -92,6 +94,7 @@ impl Store {
 
     pub fn new_in_memory(initial_ip: Ipv4Addr) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        Self::configure_auto_vacuum(&conn)?;
         let store = Store {
             db_path: PathBuf::new(),
             conn: ReentrantMutex::new(conn),
@@ -101,6 +104,17 @@ impl Store {
         };
         store.init_tables()?;
         Ok(store)
+    }
+
+    fn configure_auto_vacuum(conn: &Connection) -> Result<()> {
+        let current_mode: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if current_mode != 2 {
+            conn.pragma_update(None, "auto_vacuum", Self::AUTO_VACUUM_MODE)?;
+            // SQLite applies a changed auto_vacuum mode only after VACUUM.
+            // This also migrates databases created before auto_vacuum was enabled.
+            conn.execute_batch("VACUUM")?;
+        }
+        Ok(())
     }
 
     fn init_tables(&self) -> Result<()> {
@@ -167,6 +181,12 @@ impl Store {
         // endregion: connections
         Ok(())
     }
+
+    pub fn vacuum(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
 }
 
 pub fn now() -> u64 {
@@ -174,4 +194,20 @@ pub fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn enables_incremental_auto_vacuum() {
+        let store = Store::new_in_memory(Ipv4Addr::new(127, 0, 0, 1)).unwrap();
+        let conn = store.conn.lock();
+        let mode: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+    }
 }
