@@ -1,6 +1,6 @@
 [package]
 name = "hermesdns"
-version = "20261109.0.1"
+version = "20261210.0.0"
 authors = ["gfreezy <gfreezy@gmail.com>"]
 edition.workspace = true
 
