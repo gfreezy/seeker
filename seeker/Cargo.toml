@@ -66,6 +66,7 @@ tracing-chrome = ["dep:tracing-chrome"]
 integration-tests = ["dep:testcontainers"]
 
 [dev-dependencies]
+rcgen = "0.13"
 serde_json = { workspace = true }
 
 

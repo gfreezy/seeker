@@ -17,7 +17,6 @@ pub struct Socks5UdpSocket {
 
 impl Socks5UdpSocket {
     pub async fn new(socks5_server: SocketAddr) -> Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
         let mut conn = timeout(Duration::from_secs(1), TcpStream::connect(socks5_server)).await??;
         let handshake_req = HandshakeRequest::new(vec![SOCKS5_AUTH_METHOD_NONE]);
         handshake_req.write_to(&mut conn).await?;
@@ -27,7 +26,7 @@ impl Socks5UdpSocket {
         }
         let req_header = TcpRequestHeader::new(
             Command::UdpAssociate,
-            Address::SocketAddress("0.0.0.0:0".parse().expect("never error")),
+            Address::SocketAddress(crate::wildcard_for(socks5_server)),
         );
         req_header.write_to(&mut conn).await?;
         let resp_header = TcpResponseHeader::read_from(&mut conn).await?;
@@ -46,7 +45,14 @@ impl Socks5UdpSocket {
                 ));
             }
         };
-        socket.connect(server_bind_addr).await?;
+        let mut relay = server_bind_addr;
+        if relay.ip().is_unspecified() {
+            let port = relay.port();
+            relay = socks5_server;
+            relay.set_port(port);
+        }
+        let socket = UdpSocket::bind(crate::wildcard_for(relay)).await?;
+        socket.connect(relay).await?;
         Ok(Socks5UdpSocket {
             socket,
             associate_conn: conn,
@@ -54,35 +60,46 @@ impl Socks5UdpSocket {
     }
 
     pub async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
-        let mut buffer = vec![0; 1600];
-        let udp_header = UdpAssociateHeader::new(0, Address::SocketAddress(addr));
-        let mut size = 0;
-        udp_header.write_to_buf(&mut buffer[size..].as_mut());
-        size += udp_header.serialized_len();
-        buffer[size..size + buf.len()].copy_from_slice(buf);
-        size += buf.len();
-        let send_size = self.socket.send(&buffer[..size]).await?;
-        assert_eq!(send_size, size);
+        let header = UdpAssociateHeader::new(0, Address::SocketAddress(addr));
+        let mut packet = Vec::with_capacity(header.serialized_len() + buf.len());
+        header.write_to_buf(&mut packet);
+        packet.extend_from_slice(buf);
+        self.socket.send(&packet).await?;
         Ok(buf.len())
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        let mut buffer = vec![0; 1500];
+        // RSV (2), FRAG (1), ATYP (1), IPv6 (16), port (2).
+        const MAX_HEADER: usize = 22;
+        // Allow one more byte to detect a truncated datagram.
+        let mut buffer = vec![0; buf.len() + MAX_HEADER + 1];
         let size = self.socket.recv(&mut buffer).await?;
-        let udp_header = UdpAssociateHeader::read_from(&mut buffer.as_slice()).await?;
+        if size == buffer.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "truncated SOCKS5 UDP datagram",
+            ));
+        }
+        let mut data = &buffer[..size];
+        let udp_header = UdpAssociateHeader::read_from(&mut data).await?;
         if udp_header.frag != 0 {
             return Err(Error::new(ErrorKind::InvalidData, "frag is not allowed"));
         }
-        let udp_header_len = udp_header.serialized_len();
         let addr = udp_header.address;
-        buf[..size - udp_header_len].copy_from_slice(&buffer[udp_header_len..size]);
+        if data.len() > buf.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "UDP payload exceeds receive buffer",
+            ));
+        }
+        buf[..data.len()].copy_from_slice(data);
         let socket_addr = match addr {
             Address::SocketAddress(socket_addr) => socket_addr,
             Address::DomainNameAddress(_, _) => {
                 return Err(Error::new(ErrorKind::InvalidData, "invalid addr format"));
             }
         };
-        Ok((size - udp_header_len, socket_addr))
+        Ok((data.len(), socket_addr))
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {

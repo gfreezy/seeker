@@ -11,7 +11,18 @@ pub async fn create_dns_server(
     rules: ProxyRules,
     async_resolver: TokioResolver,
 ) -> (DnsUdpServer, RuleBasedDnsResolver) {
-    let resolver = RuleBasedDnsResolver::new(bypass_direct, rules, async_resolver).await;
+    create_dns_server_with_ipv6(listens, bypass_direct, rules, async_resolver, None).await
+}
+
+pub async fn create_dns_server_with_ipv6(
+    listens: Vec<String>,
+    bypass_direct: bool,
+    rules: ProxyRules,
+    async_resolver: TokioResolver,
+    tun_ipv6: Option<std::net::Ipv6Addr>,
+) -> (DnsUdpServer, RuleBasedDnsResolver) {
+    let resolver =
+        RuleBasedDnsResolver::new_with_ipv6(bypass_direct, rules, async_resolver, tun_ipv6).await;
     let server = DnsUdpServer::new(listens, Box::new(resolver.clone())).await;
     (server, resolver)
 }
@@ -43,7 +54,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn new_resolver(ip: String, port: u16) -> TokioResolver {
         let mut name_servers = NameServerConfigGroup::new();
-        let socket_addr = format!("{ip}:{port}").parse().unwrap();
+        let socket_addr = std::net::SocketAddr::new(ip.parse().unwrap(), port);
         name_servers.push(NameServerConfig::new(socket_addr, Protocol::Udp));
 
         // Construct a new Resolver with default configuration options
@@ -53,6 +64,44 @@ pub(crate) mod tests {
         )
         .with_options(ResolverOpts::default())
         .build()
+    }
+
+    #[test]
+    fn ipv6_dns_listener_aaaa_round_trip() {
+        store::Store::setup_global_for_test();
+        tokio_test::block_on(async {
+            let socket = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let upstream = new_resolver("127.0.0.1".into(), 53).await;
+            let (server, resolver) = create_dns_server_with_ipv6(
+                vec![addr.to_string()],
+                false,
+                ProxyRules::new(vec![], None),
+                upstream,
+                Some("fd12:3456::1".parse().unwrap()),
+            )
+            .await;
+            drop(socket);
+            let task = tokio::spawn(server.run_server());
+            // The first poll of run_server binds all literal socket addresses.
+            tokio::task::yield_now().await;
+            let client = DnsNetworkClient::new(0, Duration::from_secs(2)).await;
+            let result = time::timeout(
+                Duration::from_secs(3),
+                client.send_query("dns6.test", QueryType::AAAA, ("::1", addr.port()), true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let hermesdns::DnsRecord::AAAA { addr, .. } = result.answers[0] else {
+                panic!()
+            };
+            assert_eq!(
+                resolver.lookup_ip(addr.into()).as_deref(),
+                Some("dns6.test")
+            );
+            task.abort();
+        });
     }
 
     #[test]

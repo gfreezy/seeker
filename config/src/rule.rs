@@ -1,7 +1,6 @@
-use crate::parse_cidr;
 use maxminddb::geoip2::Country;
 use parking_lot::{Mutex, RwLock};
-use smoltcp::wire::Ipv4Cidr;
+use smoltcp::wire::IpCidr;
 use std::fmt::{self, Formatter};
 use std::fs::File;
 use std::io::{BufWriter, copy};
@@ -15,7 +14,7 @@ pub enum Rule {
     Domain(String, Action),
     DomainSuffix(String, Action),
     DomainKeyword(String, Action),
-    IpCidr(Ipv4Cidr, Action),
+    IpCidr(IpCidr, Action),
     GeoIp(String, Action),
     Match(Action),
 }
@@ -169,22 +168,14 @@ impl ProxyRules {
     }
 
     pub fn action_for_domain(&self, domain: Option<&str>, ip: Option<IpAddr>) -> Option<Action> {
-        let ip = ip.and_then(|ip| match ip {
-            IpAddr::V4(ip) => Some(ip),
-            _ => None,
-        });
         let rules = self.rules.read();
 
         let matched_rule = rules.iter().find(|rule| match (rule, domain, ip) {
             (Rule::Domain(d, _), Some(domain), _) if d == domain => true,
             (Rule::DomainSuffix(d, _), Some(domain), _) if domain.ends_with(d) => true,
             (Rule::DomainKeyword(d, _), Some(domain), _) if domain.contains(d) => true,
-            (Rule::IpCidr(cidr, _), _, Some(ip)) if cidr.contains_addr(&ip) => true,
-            (Rule::GeoIp(name, _), _, Some(ip))
-                if self.did_geo_ip_matches_name(ip.into(), name) =>
-            {
-                true
-            }
+            (Rule::IpCidr(cidr, _), _, Some(ip)) if cidr.contains_addr(&ip.into()) => true,
+            (Rule::GeoIp(name, _), _, Some(ip)) if self.did_geo_ip_matches_name(ip, name) => true,
             (Rule::Match(_), _, _) => true,
             _ => false,
         });
@@ -210,7 +201,7 @@ impl ProxyRules {
         Action::Direct
     }
 
-    pub fn additional_cidrs(&self) -> Vec<Ipv4Cidr> {
+    pub fn additional_cidrs(&self) -> Vec<IpCidr> {
         let rules = self.rules.read();
         rules
             .iter()
@@ -250,7 +241,7 @@ impl FromStr for Action {
         } else if let Some(probe) = s.strip_prefix("PROBE(").and_then(|s| s.strip_suffix(")")) {
             Action::Probe(probe.to_string())
         } else {
-            panic!("Invalid action: {s}")
+            return Err(());
         })
     }
 }
@@ -269,21 +260,37 @@ impl FromStr for Rule {
         let (rule, criteria, action) = match segments.len() {
             2 => (segments[0], "", segments[1]),
             3 => (segments[0], segments[1], segments[2]),
-            _ => unreachable!("{}", s),
+            _ => return Err(format!("invalid rule: {s}")),
         };
 
+        let action =
+            Action::from_str(action).map_err(|_| format!("invalid action in rule: {s}"))?;
         Ok(match rule {
-            "DOMAIN" => Rule::Domain(criteria.to_string(), Action::from_str(action).unwrap()),
-            "DOMAIN-SUFFIX" => {
-                Rule::DomainSuffix(criteria.to_string(), Action::from_str(action).unwrap())
+            "DOMAIN" => Rule::Domain(criteria.to_string(), action),
+            "DOMAIN-SUFFIX" => Rule::DomainSuffix(criteria.to_string(), action),
+            "DOMAIN-KEYWORD" => Rule::DomainKeyword(criteria.to_string(), action),
+            "IP-CIDR" | "IP-CIDR6" => {
+                let cidr = criteria
+                    .parse::<IpCidr>()
+                    .map_err(|_| format!("invalid CIDR: {criteria}"))?;
+                let cidr = match cidr {
+                    IpCidr::Ipv4(_) if rule == "IP-CIDR6" => {
+                        return Err(format!("expected IPv6 CIDR: {criteria}"));
+                    }
+                    IpCidr::Ipv4(v4) => IpCidr::Ipv4(v4.network()),
+                    IpCidr::Ipv6(v6) => {
+                        let mask = u128::MAX
+                            .checked_shl(128 - u32::from(v6.prefix_len()))
+                            .unwrap_or(0);
+                        let network = std::net::Ipv6Addr::from(v6.address().to_bits() & mask);
+                        IpCidr::new(network.into(), v6.prefix_len())
+                    }
+                };
+                Rule::IpCidr(cidr, action)
             }
-            "DOMAIN-KEYWORD" => {
-                Rule::DomainKeyword(criteria.to_string(), Action::from_str(action).unwrap())
-            }
-            "IP-CIDR" => Rule::IpCidr(parse_cidr(criteria)?, Action::from_str(action).unwrap()),
-            "GEOIP" => Rule::GeoIp(criteria.to_string(), Action::from_str(action).unwrap()),
-            "MATCH" => Rule::Match(Action::from_str(action).unwrap()),
-            _ => unreachable!(),
+            "GEOIP" => Rule::GeoIp(criteria.to_string(), action),
+            "MATCH" => Rule::Match(action),
+            _ => return Err(format!("unknown rule: {rule}")),
         })
     }
 }
@@ -341,6 +348,32 @@ fn download_geoip_database(url: &str, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ipv6_rules_match_only_their_family() {
+        let rules = super::ProxyRules::new(
+            vec![
+                "IP-CIDR,0.0.0.0/0,REJECT".parse().unwrap(),
+                "IP-CIDR6,2001:db8::1234/48,PROXY(test)".parse().unwrap(),
+                "IP-CIDR,::/0,DIRECT".parse().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            rules.action_for_domain(None, Some("2001:db8::1".parse().unwrap())),
+            Some(super::Action::Proxy("test".into()))
+        );
+        assert_eq!(
+            rules.action_for_domain(None, Some("2001:db9::1".parse().unwrap())),
+            Some(super::Action::Direct)
+        );
+        assert_eq!(
+            rules.action_for_domain(None, Some("192.0.2.1".parse().unwrap())),
+            Some(super::Action::Reject)
+        );
+        assert_eq!(rules.additional_cidrs()[0].to_string(), "2001:db8::/48");
+        assert!("IP-CIDR6,::1/129,DIRECT".parse::<super::Rule>().is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -3,9 +3,13 @@ import socket
 import threading
 
 
-def udp_echo(port):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("0.0.0.0", port))
+def udp_echo(port, family=socket.AF_INET):
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(("::", port))
+        else:
+            sock.bind(("0.0.0.0", port))
         while True:
             data, address = sock.recvfrom(65535)
             sock.sendto(data, address)
@@ -27,4 +31,7 @@ def tcp_echo():
 
 for port in [4443, 18081]:
     threading.Thread(target=udp_echo, args=(port,), daemon=True).start()
+if socket.has_ipv6:
+    for port in [4443, 18081]:
+        threading.Thread(target=udp_echo, args=(port, socket.AF_INET6), daemon=True).start()
 tcp_echo()

@@ -5,6 +5,8 @@ mod api_server;
 mod config_encryptor;
 mod config_watcher;
 mod dns_client;
+#[cfg(all(test, feature = "integration-tests"))]
+mod dual_stack_tests;
 mod group_servers_chooser;
 mod hy2_pool;
 mod icmp_relay;
@@ -25,7 +27,7 @@ mod upgrade;
 use clap::{Parser, Subcommand};
 use parking_lot::Mutex;
 use std::env::current_dir;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,8 +157,18 @@ async fn main() -> anyhow::Result<()> {
     let dns = config
         .dns_listens
         .iter()
-        .map(|addr| addr.parse::<SocketAddrV4>().unwrap().ip().to_string())
-        .collect();
+        .map(|addr| {
+            let ip = addr
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid dns_listens address: {addr}"))?
+                .ip();
+            Ok(match ip {
+                std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+                std::net::IpAddr::V6(ip) if ip.is_unspecified() => "::1".to_string(),
+                ip => ip.to_string(),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let dns_setup = Arc::new(Mutex::new(DNSSetup::new(dns)));
 
     let uid = args.user_id;
@@ -183,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let cidr = config.tun_cidr.to_string();
         let redir_mode = config.redir_mode;
+        let tun_ipv6 = config.tun_ipv6;
         let client = ProxyClient::new(config, uid, show_stats, dns_setup.clone())
             .instrument(tracing::trace_span!("ProxyClient.new"))
             .await;
@@ -193,8 +206,11 @@ async fn main() -> anyhow::Result<()> {
 
         let mut _iptables_setup: Option<IptablesSetup> = None;
         if redir_mode {
-            let setup = IptablesSetup::new(REDIR_LISTEN_PORT, cidr);
-            setup.start();
+            let mut setup = IptablesSetup::new(REDIR_LISTEN_PORT, cidr);
+            if let Some(v6) = tun_ipv6 {
+                setup = setup.with_ipv6(v6.address());
+            }
+            setup.start()?;
             _iptables_setup = Some(setup);
         }
 
@@ -263,9 +279,11 @@ fn load_config(
     // If dns_servers is empty, use original dns servers.
     if c.dns_servers.is_empty() {
         for dns in original_dns {
-            c.dns_servers.push(config::DnsServerAddr::UdpSocketAddr(
-                format!("{dns}:53").parse()?,
-            ));
+            c.dns_servers
+                .push(config::DnsServerAddr::UdpSocketAddr(SocketAddr::new(
+                    dns.parse()?,
+                    53,
+                )));
         }
     }
     Ok(c)

@@ -3,16 +3,18 @@
 //! This module provides types for passing ICMP packets between tun_nat and external handlers.
 //! The actual ICMP processing (DNS resolution, sending pings) is done outside tun_nat.
 
-use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
-use std::net::Ipv4Addr;
+use smoltcp::wire::{
+    Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, IpProtocol, Ipv4Packet, Ipv6Packet,
+};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// An ICMP Echo Request extracted from TUN for external processing.
 #[derive(Debug, Clone)]
-pub struct IcmpEchoRequest {
+pub struct IcmpEchoRequest<A = Ipv4Addr> {
     /// Source IP (the client that sent the ping)
-    pub src_ip: Ipv4Addr,
+    pub src_ip: A,
     /// Destination IP (the fake IP being pinged)
-    pub dst_ip: Ipv4Addr,
+    pub dst_ip: A,
     /// ICMP identifier
     pub ident: u16,
     /// ICMP sequence number
@@ -46,6 +48,25 @@ pub fn parse_icmp_echo_request(packet_data: &[u8]) -> Option<IcmpEchoRequest> {
         seq_no: icmp_packet.echo_seq_no(),
         payload,
         ttl: ipv4_packet.hop_limit(),
+    })
+}
+
+pub(crate) fn parse_icmpv6_echo_request(data: &[u8]) -> Option<IcmpEchoRequest<Ipv6Addr>> {
+    let ip = Ipv6Packet::new_checked(data).ok()?;
+    if ip.next_header() != IpProtocol::Icmpv6 {
+        return None;
+    }
+    let packet = Icmpv6Packet::new_checked(ip.payload()).ok()?;
+    if packet.msg_type() != Icmpv6Message::EchoRequest || packet.msg_code() != 0 {
+        return None;
+    }
+    Some(IcmpEchoRequest {
+        src_ip: ip.src_addr(),
+        dst_ip: ip.dst_addr(),
+        ident: packet.echo_ident(),
+        seq_no: packet.echo_seq_no(),
+        payload: packet.payload().to_vec(),
+        ttl: ip.hop_limit(),
     })
 }
 

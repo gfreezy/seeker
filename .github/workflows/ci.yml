@@ -69,3 +69,5 @@ jobs:
         run: rustup update stable
       - name: Run tests
         run: cargo test --workspace --features integration-tests
+      - name: Test dual-stack REDIRECT in isolated Linux namespaces
+        run: bash tests/redir.sh

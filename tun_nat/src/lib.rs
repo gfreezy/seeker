@@ -7,17 +7,25 @@ use bitvec::vec::BitVec;
 use object_pool::{Pool, ReusableOwned};
 use parking_lot::RwLock;
 use route_manager::{Route, RouteManager};
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Cidr, Ipv4Packet, TcpPacket, UdpPacket};
+use smoltcp::wire::{
+    IpAddress, IpCidr, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet, TcpPacket, UdpPacket,
+};
 use std::collections::HashMap;
 use std::io::Result;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 pub use icmp::IcmpEchoRequest;
+
+#[derive(Default, Clone)]
+pub struct IcmpChannels {
+    pub v4: Option<crossbeam_channel::Sender<IcmpEchoRequest>>,
+    pub v6: Option<crossbeam_channel::Sender<IcmpEchoRequest<Ipv6Addr>>>,
+}
 
 const BEGIN_PORT: u16 = 50000;
 const END_PORT: u16 = 60000;
@@ -49,46 +57,128 @@ impl Drop for NatJoinHandle {
     }
 }
 
-macro_rules! route_packet {
-    ($packet_ty: tt, $ipv4_packet: expr_2021, $session_manager: expr_2021, $relay_addr: expr_2021, $relay_port: expr_2021) => {{
-        let src_addr = $ipv4_packet.src_addr().into();
-        let dest_addr = $ipv4_packet.dst_addr().into();
-        let mut packet =
-            $packet_ty::new_checked($ipv4_packet.payload_mut()).expect("invalid packet");
-        let src_port = packet.src_port();
-        let dest_port = packet.dst_port();
-
-        if let Some((new_src_addr, new_src_port, new_dst_addr, new_dest_port)) =
-            if src_addr == $relay_addr && src_port == $relay_port {
-                let session_manager = $session_manager.read();
-                session_manager.get_by_port(dest_port).map(|assoc| {
-                    (
-                        assoc.dest_addr.into(),
-                        assoc.dest_port,
-                        assoc.src_addr.into(),
-                        assoc.src_port,
-                    )
-                })
+/// Rewrite the transport header and return the addresses for the IP header.
+/// Both directions use the same session and transport pseudo-header logic.
+fn translate_transport(
+    protocol: IpProtocol,
+    src: IpAddr,
+    dst: IpAddr,
+    relay: SocketAddr,
+    sessions: &RwLock<InnerSessionManager>,
+    payload: &mut [u8],
+) -> Option<(IpAddr, IpAddr)> {
+    macro_rules! rewrite {
+        ($ty:ident) => {{
+            let mut packet = $ty::new_checked(payload).ok()?;
+            let from = SocketAddr::new(src, packet.src_port());
+            let to = SocketAddr::new(dst, packet.dst_port());
+            let (new_src, new_dst) = if from == relay {
+                let manager = sessions.read();
+                let assoc = manager.get_by_port(to.port())?;
+                if assoc.dest_addr != dst || assoc.protocol != protocol {
+                    return None;
+                }
+                (
+                    SocketAddr::new(assoc.dest_addr, assoc.dest_port),
+                    SocketAddr::new(assoc.src_addr, assoc.src_port),
+                )
             } else {
-                let mut session_manager = $session_manager.write();
+                let mut manager = sessions.write();
                 let port =
-                    session_manager.get_or_create_session(src_addr, src_port, dest_addr, dest_port);
-                session_manager.update_activity_for_port(port);
-                Some((dest_addr.into(), port, $relay_addr.into(), $relay_port))
-            }
-        {
-            packet.set_src_port(new_src_port);
-            packet.set_dst_port(new_dest_port);
+                    manager.get_or_create_session(protocol, src, from.port(), dst, to.port());
+                manager.update_activity_for_port(port);
+                (SocketAddr::new(dst, port), relay)
+            };
+            packet.set_src_port(new_src.port());
+            packet.set_dst_port(new_dst.port());
             packet.fill_checksum(
-                &IpAddress::Ipv4(new_src_addr),
-                &IpAddress::Ipv4(new_dst_addr),
+                &IpAddress::from(new_src.ip()),
+                &IpAddress::from(new_dst.ip()),
             );
-            $ipv4_packet.set_src_addr(new_src_addr);
-            $ipv4_packet.set_dst_addr(new_dst_addr);
+            Some((new_src.ip(), new_dst.ip()))
+        }};
+    }
+    match protocol {
+        IpProtocol::Udp => rewrite!(UdpPacket),
+        IpProtocol::Tcp => rewrite!(TcpPacket),
+        _ => None,
+    }
+}
 
-            $ipv4_packet.fill_checksum();
+fn translate_packet(
+    buf: &mut [u8],
+    relay: (Ipv4Addr, Option<Ipv6Addr>),
+    port: u16,
+    sessions: &RwLock<InnerSessionManager>,
+    icmp: Option<&IcmpChannels>,
+) -> Option<()> {
+    match buf.first()? >> 4 {
+        4 => {
+            let mut packet = Ipv4Packet::new_checked(&mut *buf).ok()?;
+            let dst = packet.dst_addr();
+            if dst == relay.0
+                || dst.is_broadcast()
+                || dst.is_multicast()
+                || packet.more_frags()
+                || packet.frag_offset() != 0
+            {
+                return None;
+            }
+            if packet.next_header() == IpProtocol::Icmp {
+                if let Some(tx) = icmp.and_then(|channels| channels.v4.as_ref())
+                    && let Some(request) = parse_icmp_echo_request(buf)
+                {
+                    let _ = tx.send(request);
+                }
+                return None;
+            }
+            let (IpAddr::V4(src), IpAddr::V4(dst)) = translate_transport(
+                packet.next_header(),
+                packet.src_addr().into(),
+                dst.into(),
+                SocketAddr::new(relay.0.into(), port),
+                sessions,
+                packet.payload_mut(),
+            )?
+            else {
+                return None;
+            };
+            packet.set_src_addr(src);
+            packet.set_dst_addr(dst);
+            packet.fill_checksum();
         }
-    }};
+        6 => {
+            let relay = relay.1?;
+            let mut packet = Ipv6Packet::new_checked(&mut *buf).ok()?;
+            let dst = packet.dst_addr();
+            if dst == relay || dst.is_multicast() || dst.is_unspecified() {
+                return None;
+            }
+            if packet.next_header() == IpProtocol::Icmpv6 {
+                if let Some(tx) = icmp.and_then(|channels| channels.v6.as_ref())
+                    && let Some(request) = icmp::parse_icmpv6_echo_request(buf)
+                {
+                    let _ = tx.send(request);
+                }
+                return None;
+            }
+            let (IpAddr::V6(src), IpAddr::V6(dst)) = translate_transport(
+                packet.next_header(),
+                packet.src_addr().into(),
+                dst.into(),
+                SocketAddr::new(relay.into(), port),
+                sessions,
+                packet.payload_mut(),
+            )?
+            else {
+                return None;
+            };
+            packet.set_src_addr(src);
+            packet.set_dst_addr(dst);
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Run NAT without ICMP support (backward compatible).
@@ -129,11 +219,43 @@ pub fn run_nat_with_icmp(
     threads_per_queue: usize,
     icmp_request_tx: Option<crossbeam_channel::Sender<IcmpEchoRequest>>,
 ) -> Result<(SessionManager, NatJoinHandle)> {
+    let routes: Vec<_> = addition_cidrs.iter().copied().map(IpCidr::Ipv4).collect();
+    run_dual_stack_nat(
+        tun_name,
+        tun_ip,
+        tun_cidr,
+        None,
+        relay_port,
+        &routes,
+        queue_number,
+        threads_per_queue,
+        IcmpChannels {
+            v4: icmp_request_tx,
+            v6: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dual_stack_nat(
+    tun_name: &str,
+    tun_ip: Ipv4Addr,
+    tun_cidr: Ipv4Cidr,
+    tun_ipv6: Option<Ipv6Cidr>,
+    relay_port: u16,
+    addition_cidrs: &[IpCidr],
+    queue_number: usize,
+    threads_per_queue: usize,
+    icmp_channels: IcmpChannels,
+) -> Result<(SessionManager, NatJoinHandle)> {
     const BUF_SIZE: usize = 2000;
 
-    // Create TUN device with IPv4 configuration using tun-rs
+    // Both families share the device, queues and session port allocator.
     let netmask = tun_cidr.prefix_len();
     let tun = TunDevice::new_with_ipv4(tun_name, tun_ip, netmask, None)?;
+    if let Some(cidr) = tun_ipv6 {
+        tun.add_ipv6_address(cidr.address(), cidr.prefix_len())?;
+    }
     let device_name = tun.name()?;
     tracing::info!(tun_name = %device_name, "TUN device created");
 
@@ -141,34 +263,36 @@ pub fn run_nat_with_icmp(
     tun.set_enabled(true)?;
 
     // Handle additional CIDRs routing using route_manager
-    if !addition_cidrs.is_empty() {
+    if addition_cidrs
+        .iter()
+        .any(|c| matches!(c, IpCidr::Ipv4(_)) || tun_ipv6.is_some())
+    {
         let mut route_manager = RouteManager::new()
             .map_err(|e| std::io::Error::other(format!("Failed to create route manager: {e}")))?;
 
         for additional_cidr in addition_cidrs {
-            // Convert Ipv4Cidr to IpAddr for route_manager
-            // Get the network address from CIDR
-            let network_addr = IpAddr::V4(additional_cidr.address());
-            let gateway_addr = IpAddr::V4(tun_ip);
-
+            let network_addr: IpAddr = additional_cidr.address().into();
             let route = Route::new(network_addr, additional_cidr.prefix_len())
-                .with_if_name(device_name.clone())
-                .with_gateway(gateway_addr);
+                .with_if_name(device_name.clone());
+            let route = match network_addr {
+                IpAddr::V4(_) => route.with_gateway(tun_ip.into()),
+                IpAddr::V6(_) if tun_ipv6.is_some() => route,
+                IpAddr::V6(_) => continue,
+            };
 
             if let Err(e) = route_manager.add(&route) {
                 tracing::warn!("Failed to add route for CIDR {}: {}", additional_cidr, e);
             } else {
                 tracing::info!(
-                    "Added route for CIDR {} via {} on {}",
+                    "Added route for CIDR {} on {}",
                     additional_cidr,
-                    tun_ip,
                     device_name
                 );
             }
         }
     }
 
-    let relay_addr = tun_ip;
+    let relay_addr = (tun_ip, tun_ipv6.map(|v| v.address()));
 
     let session_manager = Arc::new(RwLock::new(InnerSessionManager::new(BEGIN_PORT, END_PORT)));
     let session_manager_clone = session_manager.clone();
@@ -185,7 +309,7 @@ pub fn run_nat_with_icmp(
     let (processed_tx, processed_rx) = crossbeam_channel::unbounded::<ReusableOwned<Vec<u8>>>();
 
     // Log ICMP support status
-    if icmp_request_tx.is_some() {
+    if icmp_channels.v4.is_some() || icmp_channels.v6.is_some() {
         tracing::info!("ICMP channel support enabled (direct reply mode)");
     }
 
@@ -207,7 +331,7 @@ pub fn run_nat_with_icmp(
             let processed_tx = processed_tx.clone();
             let sm = session_manager.clone();
             let should_quit = should_quit_clone.clone();
-            let icmp_tx = icmp_request_tx.clone();
+            let icmp_tx = icmp_channels.clone();
             thread::Builder::new()
                 .name(format!("tun-nat-worker-{i}"))
                 .spawn(move || {
@@ -347,61 +471,26 @@ fn process_packets(
     rx: crossbeam_channel::Receiver<ReusableOwned<Vec<u8>>>,
     processed_tx: crossbeam_channel::Sender<ReusableOwned<Vec<u8>>>,
     session_manager: Arc<RwLock<InnerSessionManager>>,
-    relay_addr: Ipv4Addr,
+    relay_addr: (Ipv4Addr, Option<Ipv6Addr>),
     relay_port: u16,
     should_quit: Arc<AtomicBool>,
-    icmp_request_tx: Option<crossbeam_channel::Sender<IcmpEchoRequest>>,
+    icmp_channels: IcmpChannels,
 ) {
     while !should_quit.load(Ordering::Relaxed) {
         let mut buf = match rx.recv() {
             Ok(buf) => buf,
             Err(_) => break,
         };
-        let Ok(mut ipv4_packet) = Ipv4Packet::new_checked(&mut *buf) else {
-            tracing::error!("tun_nat: invalid ipv4 packet");
+        if translate_packet(
+            &mut buf,
+            relay_addr,
+            relay_port,
+            &session_manager,
+            Some(&icmp_channels),
+        )
+        .is_none()
+        {
             continue;
-        };
-
-        let relay_addr_bytes = relay_addr.octets();
-        let dst_addr = ipv4_packet.dst_addr();
-        if dst_addr.octets().as_slice() == relay_addr_bytes.as_slice() || dst_addr.is_broadcast() {
-            tracing::info!(
-                "tun_nat: drop packet to relay_addr or broadcast, dst_addr: {:?}, relay_addr: {:?}",
-                dst_addr,
-                relay_addr
-            );
-            continue;
-        }
-
-        match ipv4_packet.next_header() {
-            IpProtocol::Udp => route_packet!(
-                UdpPacket,
-                ipv4_packet,
-                session_manager,
-                relay_addr,
-                relay_port
-            ),
-            IpProtocol::Tcp => route_packet!(
-                TcpPacket,
-                ipv4_packet,
-                session_manager,
-                relay_addr,
-                relay_port
-            ),
-            IpProtocol::Icmp => {
-                // Send ICMP Echo Request to external handler if channel is available
-                if let Some(ref tx) = icmp_request_tx
-                    && let Some(request) = parse_icmp_echo_request(&buf)
-                    && let Err(e) = tx.send(request)
-                {
-                    tracing::debug!("Failed to send ICMP request: {:?}", e);
-                }
-                // ICMP packets are handled externally, don't route through normal path
-                continue;
-            }
-            _ => {
-                continue;
-            }
         }
         if let Err(e) = processed_tx.send(buf) {
             eprintln!("Failed to send processed packet back: {e:?}");
@@ -410,9 +499,10 @@ fn process_packets(
 }
 
 pub struct Association {
-    pub src_addr: Ipv4Addr,
+    protocol: IpProtocol,
+    pub src_addr: IpAddr,
     pub src_port: u16,
-    pub dest_addr: Ipv4Addr,
+    pub dest_addr: IpAddr,
     pub dest_port: u16,
     last_activity_ts: u64,
     recycling: bool,
@@ -428,8 +518,8 @@ impl SessionManager {
         let inner = self.inner.read();
         inner.map.get(&port).map(|assoc| {
             (
-                SocketAddr::new(assoc.src_addr.into(), assoc.src_port),
-                SocketAddr::new(assoc.dest_addr.into(), assoc.dest_port),
+                SocketAddr::new(assoc.src_addr, assoc.src_port),
+                SocketAddr::new(assoc.dest_addr, assoc.dest_port),
             )
         })
     }
@@ -449,7 +539,7 @@ impl SessionManager {
 
 struct InnerSessionManager {
     map: HashMap<u16, Association>,
-    reverse_map: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u16>,
+    reverse_map: HashMap<(IpProtocol, IpAddr, u16, IpAddr, u16), u16>,
     begin_port: u16,
     next_index: u16,
     available_ports: BitVec,
@@ -557,14 +647,15 @@ impl InnerSessionManager {
 
     pub fn get_or_create_session(
         &mut self,
-        src_addr: Ipv4Addr,
+        protocol: IpProtocol,
+        src_addr: IpAddr,
         src_port: u16,
-        dest_addr: Ipv4Addr,
+        dest_addr: IpAddr,
         dest_port: u16,
     ) -> u16 {
         if let Some(port) = self
             .reverse_map
-            .get(&(src_addr, src_port, dest_addr, dest_port))
+            .get(&(protocol, src_addr, src_port, dest_addr, dest_port))
         {
             return *port;
         }
@@ -578,6 +669,7 @@ impl InnerSessionManager {
         self.map.insert(
             port,
             Association {
+                protocol,
                 src_addr,
                 src_port,
                 dest_addr,
@@ -587,7 +679,7 @@ impl InnerSessionManager {
             },
         );
         self.reverse_map
-            .insert((src_addr, src_port, dest_addr, dest_port), port);
+            .insert((protocol, src_addr, src_port, dest_addr, dest_port), port);
 
         tracing::debug!(
             "insert port: {:?}, addr: {:?}",
@@ -619,6 +711,7 @@ impl InnerSessionManager {
                     assoc.last_activity_ts
                 );
                 reverse_map.remove(&(
+                    assoc.protocol,
                     assoc.src_addr,
                     assoc.src_port,
                     assoc.dest_addr,
@@ -637,4 +730,162 @@ fn now() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_echo_requests_keep_ident_and_payload() {
+        let sessions = RwLock::new(InnerSessionManager::new(50000, 50010));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let channels = IcmpChannels {
+            v6: Some(tx),
+            ..Default::default()
+        };
+        let relay = (Ipv4Addr::LOCALHOST, Some(Ipv6Addr::LOCALHOST));
+        let mut buf = [0u8; 51];
+        buf[0] = 0x60;
+        buf[5] = 11;
+        buf[6] = 58;
+        buf[7] = 64;
+        buf[23] = 1;
+        buf[39] = 2;
+        buf[40] = 128;
+        buf[44..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+        assert!(translate_packet(&mut buf, relay, 1300, &sessions, Some(&channels)).is_none());
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.ident, 0x0102);
+        assert_eq!(req.seq_no, 0x0304);
+        assert_eq!(req.payload, [5, 6, 7]);
+        buf[40] = 129;
+        assert!(translate_packet(&mut buf, relay, 1300, &sessions, Some(&channels)).is_none());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn ipv4_udp_round_trip_with_dual_stack_enabled() {
+        let sessions = RwLock::new(InnerSessionManager::new(50000, 50010));
+        let client = Ipv4Addr::new(10, 0, 0, 1);
+        let target = Ipv4Addr::new(10, 0, 0, 10);
+        let relay = (client, Some(Ipv6Addr::LOCALHOST));
+        let mut buf = [0u8; 32];
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf[..]);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(32);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_src_addr(client);
+        ip.set_dst_addr(target);
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_len(12);
+        udp.set_src_port(4000);
+        udp.set_dst_port(53);
+        udp.payload_mut().copy_from_slice(b"test");
+        for (src, dst) in [(50000, 1300), (53, 4000)] {
+            translate_packet(&mut buf, relay, 1300, &sessions, None).unwrap();
+            let ip = Ipv4Packet::new_checked(&buf[..]).unwrap();
+            assert!(ip.verify_checksum());
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (target, client));
+            let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+            assert_eq!((udp.src_port(), udp.dst_port()), (src, dst));
+            assert!(udp.verify_checksum(&target.into(), &client.into()));
+            assert_eq!(udp.payload(), b"test");
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf[..]);
+            ip.set_src_addr(client);
+            ip.set_dst_addr(target);
+            let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+            udp.set_src_port(1300);
+            udp.set_dst_port(src);
+        }
+    }
+
+    #[test]
+    fn ipv6_tcp_and_udp_round_trip() {
+        let sessions = RwLock::new(InnerSessionManager::new(50000, 50010));
+        let client: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let target: Ipv6Addr = "fd12:3456::b00:a".parse().unwrap();
+        let relay = (Ipv4Addr::LOCALHOST, Some(client));
+        let mut ports = Vec::new();
+
+        for protocol in [IpProtocol::Udp, IpProtocol::Tcp] {
+            let mut buf = [0u8; 64];
+            let mut ip = Ipv6Packet::new_unchecked(&mut buf[..]);
+            ip.set_version(6);
+            ip.set_src_addr(client);
+            ip.set_dst_addr(target);
+            ip.set_payload_len(24);
+            ip.set_next_header(protocol);
+            let body = ip.payload_mut();
+            body[..2].copy_from_slice(&4000u16.to_be_bytes());
+            body[2..4].copy_from_slice(&443u16.to_be_bytes());
+            if protocol == IpProtocol::Udp {
+                UdpPacket::new_unchecked(&mut *body).set_len(24);
+            } else {
+                TcpPacket::new_unchecked(&mut *body).set_header_len(20);
+            }
+            body[20..].copy_from_slice(b"test");
+            assert!(translate_packet(&mut buf, (relay.0, None), 1300, &sessions, None).is_none());
+            translate_packet(&mut buf, relay, 1300, &sessions, None).unwrap();
+            let ip = Ipv6Packet::new_checked(&buf[..]).unwrap();
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (target, client));
+            let session = u16::from_be_bytes(ip.payload()[..2].try_into().unwrap());
+            ports.push(session);
+            assert_eq!(&ip.payload()[2..4], &1300u16.to_be_bytes());
+            verify_checksum(&ip);
+            let mut ip = Ipv6Packet::new_unchecked(&mut buf[..]);
+            ip.set_src_addr(client);
+            ip.set_dst_addr(target);
+            ip.payload_mut()[..2].copy_from_slice(&1300u16.to_be_bytes());
+            ip.payload_mut()[2..4].copy_from_slice(&session.to_be_bytes());
+            translate_packet(&mut buf, relay, 1300, &sessions, None).unwrap();
+            let ip = Ipv6Packet::new_checked(&buf[..]).unwrap();
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (target, client));
+            assert_eq!(&ip.payload()[..2], &443u16.to_be_bytes());
+            assert_eq!(&ip.payload()[2..4], &4000u16.to_be_bytes());
+            assert_eq!(&ip.payload()[20..], b"test");
+            verify_checksum(&ip);
+        }
+        assert_ne!(ports[0], ports[1]);
+    }
+
+    fn verify_checksum(ip: &Ipv6Packet<&[u8]>) {
+        let src = IpAddress::Ipv6(ip.src_addr());
+        let dst = IpAddress::Ipv6(ip.dst_addr());
+        match ip.next_header() {
+            IpProtocol::Tcp => assert!(
+                TcpPacket::new_checked(ip.payload())
+                    .unwrap()
+                    .verify_checksum(&src, &dst)
+            ),
+            IpProtocol::Udp => assert!(
+                UdpPacket::new_checked(ip.payload())
+                    .unwrap()
+                    .verify_checksum(&src, &dst)
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn malformed_or_unmatched_packets_are_dropped() {
+        let sessions = RwLock::new(InnerSessionManager::new(50000, 50010));
+        let relay = (Ipv4Addr::LOCALHOST, Some(Ipv6Addr::LOCALHOST));
+        let mut buf = [0u8; 48];
+        buf[0] = 0x60;
+        buf[6] = 17;
+        buf[39] = 2;
+        for len in 0..=48 {
+            assert!(translate_packet(&mut buf[..len], relay, 1300, &sessions, None).is_none());
+        }
+        buf[5] = 8;
+        let mut udp = UdpPacket::new_unchecked(&mut buf[40..]);
+        udp.set_len(8);
+        udp.set_src_port(1300);
+        udp.set_dst_port(50000);
+        buf[23] = 1;
+        assert!(translate_packet(&mut buf, relay, 1300, &sessions, None).is_none());
+        assert!(sessions.read().map.is_empty());
+    }
 }

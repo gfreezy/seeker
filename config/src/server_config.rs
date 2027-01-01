@@ -19,7 +19,28 @@ pub enum DnsServerAddr {
     /// IP Address
     UdpSocketAddr(SocketAddr),
     /// eg. tcp://114.114.114.114:53
-    TcpSocketAddr(Url),
+    TcpSocketAddr(#[serde(deserialize_with = "deserialize_dns_url")] Url),
+}
+
+fn deserialize_dns_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Url, D::Error> {
+    use serde::de::Error;
+    let url = Url::deserialize(d)?;
+    if !["tcp", "tls"].contains(&url.scheme())
+        || url.port().is_none()
+        || url
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_none()
+    {
+        return Err(Error::custom(
+            "expected a DNS server such as tcp://[::1]:53",
+        ));
+    }
+    Ok(url)
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq, Hash, Copy)]
@@ -350,9 +371,7 @@ impl<'de> Deserialize<'de> for ServerConfig {
                 uuid,
                 flow,
             } => {
-                let addr = Address::from_str(&format!("{server}:{port}")).map_err(|_| {
-                    Error::custom(format!("invalid server address: {server}:{port}"))
-                })?;
+                let addr = Address::from((server, port));
                 Ok(ServerConfig {
                     name,
                     addr,
@@ -752,7 +771,7 @@ impl ServerConfig {
 
         let svrconfig = ServerConfig::new(
             name,
-            Address::from_str(&format!("{host}:{port}")).unwrap(),
+            Address::from((host.to_string(), port)),
             ServerProtocol::Shadowsocks,
             None,
             Some(pwd.to_string()),
@@ -802,7 +821,7 @@ impl ServerConfig {
 
         Ok(ServerConfig {
             name,
-            addr: Address::from_str(&format!("{host}:{port}")).unwrap(),
+            addr: Address::from((host.to_string(), port)),
             protocol: ServerProtocol::Trojan,
             username: None,
             password: Some(password),
@@ -869,8 +888,7 @@ impl ServerConfig {
 
         Ok(ServerConfig {
             name,
-            addr: Address::from_str(&format!("{add}:{port}"))
-                .map_err(|_| UrlParseError::InvalidServerAddr)?,
+            addr: Address::from((add.to_string(), port)),
             protocol: ServerProtocol::Vmess,
             username: Some(uuid.to_string()),
             password: None,
@@ -962,7 +980,7 @@ impl ServerConfig {
 
         Ok(ServerConfig {
             name,
-            addr: Address::from_str(&format!("{host}:{port}")).unwrap(),
+            addr: Address::from((host.to_string(), port)),
             protocol: ServerProtocol::Vless,
             username: Some(uuid),
             password: None,

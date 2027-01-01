@@ -9,26 +9,24 @@ use crate::relay_udp_socket::relay_udp_socket;
 use crate::server_chooser::{CandidateUdpSocket, ServerChooser};
 use config::rule::Action;
 use config::{Address, Config};
-use dnsserver::create_dns_server;
+use dnsserver::create_dns_server_with_ipv6;
 use dnsserver::resolver::RuleBasedDnsResolver;
 use hickory_resolver::TokioResolver;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::future::pending;
 use std::io::{Error, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use std::net::IpAddr;
-
 use std::sync::Arc;
 use sysconfig::DNSSetup;
 use tracing::{error, instrument, trace, trace_span};
 use tracing_futures::Instrument;
-use tun_nat::{SessionManager, run_nat_with_icmp};
+use tun_nat::{IcmpChannels, SessionManager, run_dual_stack_nat};
 
 pub(crate) type UdpManager = Arc<RwLock<HashMap<u16, (CandidateUdpSocket, SocketAddr, Address)>>>;
 
@@ -53,7 +51,7 @@ pub struct ProxyClient {
     dns_setup: Arc<parking_lot::Mutex<DNSSetup>>,
     background_tasks: Option<BackgroundTasks>,
     #[allow(dead_code)]
-    icmp_relay: Option<IcmpRelay>,
+    icmp_relays: Vec<IcmpRelay>,
 }
 
 impl ProxyClient {
@@ -64,8 +62,8 @@ impl ProxyClient {
         dns_setup: Arc<parking_lot::Mutex<DNSSetup>>,
     ) -> Self {
         let dns_client = DnsClient::new(&config.dns_servers, config.dns_timeout).await;
-        let (session_manager, nat_handle, icmp_relay) = setup_nat(&config, &dns_client);
         let (resolver, dns_handle) = setup_dns_server(&config, dns_client.resolver()).await;
+        let (session_manager, nat_handle, icmp_relays) = setup_nat(&config, &resolver, &dns_client);
         let (server_chooser, chooser_handle) =
             setup_server_chooser(config.clone(), dns_client.clone(), show_stats).await;
 
@@ -94,7 +92,7 @@ impl ProxyClient {
                 database_vacuum,
                 network_change_rx,
             }),
-            icmp_relay,
+            icmp_relays,
         }
     }
 
@@ -103,15 +101,33 @@ impl ProxyClient {
     }
 
     async fn run_tcp_relay_server(&self) -> Result<()> {
-        let listener = TcpListener::bind(("0.0.0.0", REDIR_LISTEN_PORT))
-            .await
-            .inspect_err(|_e| {
-                eprintln!("error: bind to {REDIR_LISTEN_PORT}");
-            })?;
+        let addr = if self.config.redir_mode {
+            std::net::Ipv4Addr::UNSPECIFIED
+        } else {
+            self.config.tun_ip
+        };
+        if let Some(v6) = self.config.tun_ipv6 {
+            let addr6 = if self.config.redir_mode {
+                std::net::Ipv6Addr::UNSPECIFIED
+            } else {
+                v6.address()
+            };
+            tokio::try_join!(self.serve_tcp(addr.into()), self.serve_tcp(addr6.into()))?;
+            Ok(())
+        } else {
+            self.serve_tcp(addr.into()).await
+        }
+    }
+
+    async fn serve_tcp(&self, ip: IpAddr) -> Result<()> {
+        let listener = bind_relay_listener(SocketAddr::new(ip, REDIR_LISTEN_PORT))?;
         loop {
-            let (conn, _peer) = match listener.accept().await {
+            let (conn, peer_addr) = match listener.accept().await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(error) => {
+                    tracing::warn!(?error, "TCP accept failed");
+                    continue;
+                }
             };
             let session_manager = self.session_manager.clone();
             let resolver = self.resolver.clone();
@@ -120,44 +136,60 @@ impl ProxyClient {
             let server_chooser = self.server_chooser.clone();
             let connectivity = self.connectivity.clone();
             let uid = self.uid;
-            let Ok(peer_addr) = conn.peer_addr() else {
-                continue;
-            };
+
             trace!(peer_addr = ?peer_addr, "new connection");
             let session_port = peer_addr.port();
 
-            let (real_src, real_dest, host) = match (config.redir_mode, &session_manager) {
-                (true, _) => {
-                    let Some(original_addr) = get_original_addr_from_socket(&conn) else {
-                        panic!("redir mode is not supported on this platform");
-                    };
-                    let host = resolver
-                        .lookup_host(&original_addr.ip().to_string())
-                        .map(|s| Address::DomainNameAddress(s, original_addr.port()))
-                        .unwrap_or_else(|| Address::SocketAddress(original_addr));
-                    (peer_addr, original_addr, host)
-                }
-                (false, Some(session_manager)) => {
-                    let Ok(ret) = get_real_src_real_dest_and_host(
-                        session_port,
-                        session_manager,
-                        &resolver,
-                        &dns_client,
-                        &config,
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    ret
-                }
-                (false, None) => panic!("session manager is None in non-redir mode"),
-            };
-
-            tracing::info!("real_src: {real_src:?}, real_desc: {real_dest:?}, host: {host:?}");
-
-            let session_manager_clone = session_manager.clone();
+            // A slow upstream AAAA lookup must not block the next accept.
             tokio::task::spawn(async move {
+                let (real_src, real_dest, host) = match (config.redir_mode, &session_manager) {
+                    (true, _) => {
+                        let Ok(original_addr) =
+                            get_original_addr_from_socket(&conn).inspect_err(|e| {
+                                tracing::warn!(
+                                    ?peer_addr,
+                                    ?e,
+                                    "failed to recover redirected destination"
+                                );
+                            })
+                        else {
+                            return;
+                        };
+                        let Ok((dest, host)) = resolve_relay_destination(
+                            original_addr,
+                            in_tun(original_addr.ip(), &config),
+                            &resolver,
+                            &dns_client,
+                        )
+                        .await
+                        .inspect_err(|err| {
+                            tracing::warn!(?original_addr, ?err, "redirect lookup failed")
+                        }) else {
+                            return;
+                        };
+                        (peer_addr, dest, host)
+                    }
+                    (false, Some(session_manager)) => {
+                        let Ok(ret) = get_real_src_real_dest_and_host(
+                            session_port,
+                            session_manager,
+                            &resolver,
+                            &dns_client,
+                            &config,
+                        )
+                        .await
+                        else {
+                            session_manager.recycle_port(session_port);
+                            return;
+                        };
+                        ret
+                    }
+                    (false, None) => panic!("session manager is None in non-redir mode"),
+                };
+
+                tracing::info!("real_src: {real_src:?}, real_desc: {real_dest:?}, host: {host:?}");
+
+                let session_manager_clone = session_manager.clone();
                 let _ = relay_tcp_stream(
                     conn,
                     real_src,
@@ -256,14 +288,27 @@ impl ProxyClient {
             !self.config.redir_mode,
             "UDP is not supported in redir mode, skipping"
         );
-        let udp_listener = Arc::new(UdpSocket::bind(format!("0.0.0.0:{REDIR_LISTEN_PORT}")).await?);
-        let mut buf = vec![0; 2000];
+        let addr = self.config.tun_ip.into();
+        if let Some(v6) = self.config.tun_ipv6 {
+            tokio::try_join!(self.serve_udp(addr), self.serve_udp(v6.address().into()))?;
+            Ok(())
+        } else {
+            self.serve_udp(addr).await
+        }
+    }
+
+    async fn serve_udp(&self, ip: IpAddr) -> Result<()> {
+        let udp_listener = Arc::new(UdpSocket::bind(SocketAddr::new(ip, REDIR_LISTEN_PORT)).await?);
+        let mut buf = vec![0; 2001];
         loop {
             let (size, peer_addr) = udp_listener.recv_from(&mut buf).await.map_err(|e| {
                 error!(?e, "udp recv error");
                 e
             })?;
-            assert!(size < 2000);
+            if size == buf.len() {
+                tracing::warn!(?peer_addr, "dropping possibly truncated UDP datagram");
+                continue;
+            }
             let session_port = peer_addr.port();
 
             let tun_socket = udp_listener.clone();
@@ -343,44 +388,50 @@ pub(crate) async fn get_action_for_addr(
 
 fn setup_nat(
     config: &Config,
+    resolver: &RuleBasedDnsResolver,
     dns_client: &DnsClient,
 ) -> (
     Option<SessionManager>,
     Option<JoinHandle<()>>,
-    Option<IcmpRelay>,
+    Vec<IcmpRelay>,
 ) {
     if config.redir_mode {
-        return (None, None, None);
+        return (None, None, vec![]);
     }
 
     let additional_cidrs = config.rules.additional_cidrs();
 
-    // Create ICMP channel for ping support (only request, reply goes directly)
-    let (icmp_request_tx, icmp_request_rx) = crossbeam_channel::unbounded();
+    let mut relays = Vec::new();
+    let mut channels = IcmpChannels::default();
+    match IcmpRelay::start(config.tun_ip, resolver.clone(), dns_client.clone()) {
+        Ok((relay, tx)) => {
+            relays.push(relay);
+            channels.v4 = Some(tx);
+        }
+        Err(e) => tracing::warn!("Failed to start ICMP relay: {e}"),
+    }
+    if let Some(cidr) = config.tun_ipv6 {
+        match IcmpRelay::start(cidr.address(), resolver.clone(), dns_client.clone()) {
+            Ok((relay, tx)) => {
+                relays.push(relay);
+                channels.v6 = Some(tx);
+            }
+            Err(e) => tracing::warn!("Failed to start ICMPv6 relay: {e}"),
+        }
+    }
 
-    let (session_manager, nat_join_handle) = run_nat_with_icmp(
+    let (session_manager, nat_join_handle) = run_dual_stack_nat(
         &config.tun_name,
         config.tun_ip,
         config.tun_cidr,
+        config.tun_ipv6,
         REDIR_LISTEN_PORT,
         &additional_cidrs,
         config.queue_number,
         config.threads_per_queue,
-        Some(icmp_request_tx),
+        channels,
     )
     .expect("run nat");
-
-    // Start ICMP relay (replies go directly to client, not through TUN)
-    let icmp_relay = match IcmpRelay::start(icmp_request_rx, dns_client.clone()) {
-        Ok(relay) => {
-            tracing::info!("ICMP relay started for ping support");
-            Some(relay)
-        }
-        Err(e) => {
-            tracing::warn!("Failed to start ICMP relay: {}. Ping will not work.", e);
-            None
-        }
-    };
 
     let handle = tokio::task::spawn(async move {
         while !nat_join_handle.is_finished() {
@@ -388,18 +439,19 @@ fn setup_nat(
         }
     });
 
-    (Some(session_manager), Some(handle), icmp_relay)
+    (Some(session_manager), Some(handle), relays)
 }
 
 async fn setup_dns_server(
     config: &Config,
     resolver: TokioResolver,
 ) -> (RuleBasedDnsResolver, JoinHandle<Result<()>>) {
-    let (dns_server, resolver) = create_dns_server(
+    let (dns_server, resolver) = create_dns_server_with_ipv6(
         config.dns_listens.clone(),
         config.tun_bypass_direct,
         config.rules.clone(),
         resolver,
+        config.tun_ipv6.map(|cidr| cidr.address()),
     )
     .await;
     let handle = tokio::task::spawn(async {
@@ -581,45 +633,48 @@ pub(crate) async fn get_real_src_real_dest_and_host(
     };
 
     trace!(src = ?real_src, dest = ?real_dest, "get real src and dest");
-    let IpAddr::V4(src_ipv4) = real_src.ip() else {
+    let is_fake = in_tun(real_dest.ip(), config);
+    if !is_fake && !in_tun(real_src.ip(), config) {
         return Err(Error::new(
             std::io::ErrorKind::InvalidData,
-            "only support ipv4",
+            format!("invalid TUN source: {real_src}"),
         ));
-    };
-    let IpAddr::V4(dest_ipv4) = real_dest.ip() else {
-        return Err(Error::new(
-            std::io::ErrorKind::InvalidData,
-            "only support ipv4",
-        ));
-    };
-    let is_src_tun_ip = config.tun_cidr.contains_addr(&src_ipv4);
-    let is_dest_tun_ip = config.tun_cidr.contains_addr(&dest_ipv4);
+    }
+    let (sock_addr, host) =
+        resolve_relay_destination(real_dest, is_fake, resolver, dns_client).await?;
+    Ok((real_src, sock_addr, host))
+}
 
-    let ip = dest_ipv4.to_string();
-    let host_optional = resolver
-        .lookup_host(&ip)
-        .map(|s| Address::DomainNameAddress(s, real_dest.port()));
+fn in_tun(ip: IpAddr, config: &Config) -> bool {
+    match ip {
+        IpAddr::V4(ip) => config.tun_cidr.contains_addr(&ip),
+        IpAddr::V6(ip) => config.tun_ipv6.is_some_and(|cidr| cidr.contains_addr(&ip)),
+    }
+}
 
-    let host = match (host_optional, is_src_tun_ip, is_dest_tun_ip) {
-        (Some(h), _, _) => h,
-
-        // 如果 src 是 tun 的 ip 且 dest 不是 tun ip，说明是指定了 ip 的访问。
-        (None, true, false) => Address::SocketAddress(real_dest),
-
-        // 如果不是 tun 的 ip，没有找到对应的域名，说明是非法的访问，需要忽略。
-        _ => {
-            return Err(Error::new(
+async fn resolve_relay_destination(
+    real_dest: SocketAddr,
+    is_fake: bool,
+    resolver: &RuleBasedDnsResolver,
+    dns_client: &DnsClient,
+) -> Result<(SocketAddr, Address)> {
+    let ip = real_dest.ip();
+    let host = if is_fake {
+        let domain = resolver.lookup_ip(ip).ok_or_else(|| {
+            Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("no host found for tun ip: {ip}"),
-            ));
-        }
+            )
+        })?;
+        Address::DomainNameAddress(domain, real_dest.port())
+    } else {
+        Address::SocketAddress(real_dest)
     };
 
     trace!(dest_host = ?host, "new relay connection");
 
     let sock_addr = match dns_client
-        .lookup_address(&host)
+        .lookup_for_destination(&host, ip)
         .instrument(tracing::trace_span!("lookup_address", ?host))
         .await
     {
@@ -631,27 +686,133 @@ pub(crate) async fn get_real_src_real_dest_and_host(
     };
 
     trace!(ip = ?ip, host = ?host, "lookup host");
-    Ok((real_src, sock_addr, host))
+    Ok((sock_addr, host))
 }
 
-// get original addr from socket use SO_ORIGINAL_DST
+fn bind_relay_listener(addr: SocketAddr) -> Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
 #[cfg(target_os = "linux")]
-fn get_original_addr_from_socket(conn: &TcpStream) -> Option<SocketAddr> {
-    // When in redir mode, we get the original destination from the socket option.
-
-    use std::net::Ipv4Addr;
-    let original_dst = nix::sys::socket::getsockopt(&conn, nix::sys::socket::sockopt::OriginalDst)
-        .expect("get original dst");
-    // convert sockaddr_in to SocketAddress
-    // sin_addr, sin_port are stored in network edian
-    let original_addr = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::from(u32::from_be(original_dst.sin_addr.s_addr))),
-        u16::from_be(original_dst.sin_port),
-    );
-    Some(original_addr)
+fn get_original_addr_from_socket(conn: &TcpStream) -> Result<SocketAddr> {
+    use nix::sys::socket::{
+        getsockopt,
+        sockopt::{Ip6tOriginalDst, OriginalDst},
+    };
+    let local = conn.local_addr()?;
+    let target = match local {
+        SocketAddr::V4(_) => {
+            let raw = getsockopt(conn, OriginalDst)?;
+            SocketAddr::from((
+                raw.sin_addr.s_addr.to_ne_bytes(),
+                u16::from_be(raw.sin_port),
+            ))
+        }
+        SocketAddr::V6(_) => {
+            let raw = getsockopt(conn, Ip6tOriginalDst)?;
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                raw.sin6_addr.s6_addr.into(),
+                u16::from_be(raw.sin6_port),
+                u32::from_be(raw.sin6_flowinfo),
+                raw.sin6_scope_id,
+            ))
+        }
+    };
+    if target.ip() == local.ip() && target.port() == local.port() {
+        return Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "connection was not redirected",
+        ));
+    }
+    Ok(target)
 }
 
-#[cfg(target_os = "macos")]
-fn get_original_addr_from_socket(_conn: &TcpStream) -> Option<SocketAddr> {
-    None
+#[cfg(not(target_os = "linux"))]
+fn get_original_addr_from_socket(_conn: &TcpStream) -> Result<SocketAddr> {
+    Err(Error::new(
+        std::io::ErrorKind::Unsupported,
+        "redir_mode requires Linux",
+    ))
+}
+
+#[cfg(test)]
+mod dual_stack_tests {
+    use super::*;
+    #[cfg(all(target_os = "linux", feature = "integration-tests"))]
+    #[tokio::test]
+    #[ignore = "run tests/redir.sh in an isolated Linux network namespace"]
+    async fn redir_original_destination() {
+        assert_eq!(
+            std::env::var("SEEKER_REDIR_NETNS").as_deref(),
+            Ok("isolated")
+        );
+        let v4 = bind_relay_listener("0.0.0.0:0".parse().unwrap()).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = bind_relay_listener((std::net::Ipv6Addr::UNSPECIFIED, port).into()).unwrap();
+        let mut rules = sysconfig::IptablesSetup::new(port, "198.18.0.0/15".into())
+            .with_ipv6("fd00:1234::1".parse().unwrap());
+        rules.start().unwrap();
+        for (listener, dest) in [(v4, "198.18.1.2:8080"), (v6, "[fd00:1234::1234]:8081")] {
+            let dest: SocketAddr = dest.parse().unwrap();
+            let peer = tokio::process::Command::new("ip")
+                .args(["netns", "exec", "client", "python3", "-c"])
+                .arg(
+                    r#"
+import socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
+    assert stream.recv(2, socket.MSG_WAITALL) == b'ok'
+"#,
+                )
+                .arg(dest.ip().to_string())
+                .arg(dest.port().to_string())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (mut stream, _) = timeout(std::time::Duration::from_secs(8), listener.accept())
+                .await
+                .expect("REDIRECT did not forward the client SYN")
+                .unwrap();
+            assert_eq!(get_original_addr_from_socket(&stream).unwrap(), dest);
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"ok")
+                .await
+                .unwrap();
+            assert!(peer.wait_with_output().await.unwrap().status.success());
+        }
+        drop(rules);
+        for program in ["iptables", "ip6tables"] {
+            let output = std::process::Command::new(program)
+                .args(["-t", "nat", "-S", "PREROUTING"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("REDIRECT"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_listener_shares_port_with_ipv4() {
+        let v4 = bind_relay_listener("0.0.0.0:0".parse().unwrap()).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = bind_relay_listener((std::net::Ipv6Addr::UNSPECIFIED, port).into()).unwrap();
+        for (listener, ip) in [
+            (v4, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            (v6, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        ] {
+            let client = TcpStream::connect(SocketAddr::new(ip, port)).await.unwrap();
+            let (server, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), ip);
+            assert_eq!(server.local_addr().unwrap(), client.peer_addr().unwrap());
+            #[cfg(target_os = "linux")]
+            assert!(get_original_addr_from_socket(&server).is_err());
+        }
+    }
 }

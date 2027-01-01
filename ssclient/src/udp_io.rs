@@ -1,10 +1,7 @@
 //! UDP relay client
 pub mod crypto_io;
 
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-};
+use std::{io, net::SocketAddr};
 
 use bytes::{Bytes, BytesMut};
 use tracing::debug;
@@ -31,7 +28,7 @@ impl SSUdpSocket {
         method: CipherType,
         key: Bytes,
     ) -> io::Result<SSUdpSocket> {
-        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0);
+        let local_addr = config::wildcard_for(server_addr);
         let socket = UdpSocket::bind(local_addr).await?;
         socket.connect(server_addr).await?;
 

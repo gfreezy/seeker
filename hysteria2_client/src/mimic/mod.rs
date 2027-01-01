@@ -9,7 +9,7 @@ use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -45,6 +45,23 @@ impl std::fmt::Debug for MimicSocket {
     }
 }
 
+fn path_payload(config: &MimicConfig, remote: SocketAddr, salamander: bool) -> io::Result<usize> {
+    let overhead = wire::transport_header_size(remote.ip())
+        + config.padding.max_len()
+        + if salamander { 8 } else { 0 };
+    let budget = usize::from(config.mtu).saturating_sub(overhead);
+    if budget < 1200 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "mimic.mtu must be at least {} for QUIC with this address family and padding",
+                1200 + overhead
+            ),
+        ));
+    }
+    Ok(budget)
+}
+
 impl MimicSocket {
     pub async fn connect(
         config: MimicConfig,
@@ -54,12 +71,7 @@ impl MimicSocket {
         config
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let SocketAddr::V4(remote_v4) = remote else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "userspace Mimic currently requires an IPv4 server address",
-            ));
-        };
+        let max_payload = path_payload(&config, remote, obfs_password.is_some())?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -68,13 +80,12 @@ impl MimicSocket {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let setup_config = config.clone();
-            let network = tokio::task::spawn_blocking(move || {
-                network::Network::open(&setup_config, remote_v4)
-            })
-            .await
-            .map_err(io::Error::other)??;
-            let local = wire::address(network.local, rand::rng().random_range(32768..61000));
-            let mut connection = Connection::new(local, remote_v4, config.clone());
+            let network =
+                tokio::task::spawn_blocking(move || network::Network::open(&setup_config, remote))
+                    .await
+                    .map_err(io::Error::other)??;
+            let local = SocketAddr::new(network.local, rand::rng().random_range(32768..61000));
+            let mut connection = Connection::new(local, remote, config.clone());
             let mut buffer = vec![0; 65535];
             let mut established = false;
             for _ in 0..4 {
@@ -114,10 +125,6 @@ impl MimicSocket {
             let shared = Arc::new(Shared::default());
             let worker_shared = shared.clone();
             let password = obfs_password.map(|s| s.as_bytes().to_vec());
-            let max_payload = config.mtu as usize
-                - 40
-                - config.padding.max_len()
-                - if password.is_some() { 8 } else { 0 };
             let worker = tokio::spawn(async move {
                 let mut session = Session {
                     network,
@@ -143,7 +150,7 @@ impl MimicSocket {
                 incoming: Mutex::new(incoming),
                 shared,
                 worker,
-                local: local.into(),
+                local,
                 remote,
                 max_payload,
             })
@@ -301,8 +308,8 @@ impl UdpPoller for MimicPoller {
 }
 
 struct Connection {
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
+    local: SocketAddr,
+    remote: SocketAddr,
     config: MimicConfig,
     initial_seq: u32,
     seq: u32,
@@ -313,7 +320,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(local: SocketAddrV4, remote: SocketAddrV4, config: MimicConfig) -> Self {
+    fn new(local: SocketAddr, remote: SocketAddr, config: MimicConfig) -> Self {
         let initial_seq: u32 = rand::random();
         Self {
             local,
@@ -639,13 +646,30 @@ mod tests {
         assert_eq!(c.received, 0);
     }
 
-    #[tokio::test]
-    async fn rejects_ipv6_before_opening_a_tun() {
-        let error =
-            MimicSocket::connect(MimicConfig::default(), "[::1]:443".parse().unwrap(), None)
-                .await
-                .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    #[test]
+    fn ipv6_mtu_and_handshake() {
+        let mut c = connection();
+        c.local = "[fd73:6565:6b65:7200::2]:40000".parse().unwrap();
+        c.remote = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(path_payload(&c.config, c.remote, false).unwrap(), 1440);
+        assert_eq!(
+            path_payload(&c.config, "192.0.2.1:443".parse().unwrap(), false).unwrap(),
+            1460
+        );
+        let mut reply = Segment::decode(&c.syn().encode(1500)).unwrap();
+        std::mem::swap(&mut reply.src, &mut reply.dst);
+        reply.flags = SYN | ACK;
+        reply.ack = c.seq;
+        reply.seq = 500;
+        let peer = Segment::decode(&reply.encode(1500)).unwrap();
+        assert!(c.matches(&peer));
+        assert!(c.handshake(&peer).unwrap().is_some());
+        c.config.padding = config::MimicPadding::Fixed(16);
+        c.config.mtu = 1280;
+        assert_eq!(path_payload(&c.config, c.remote, false).unwrap(), 1204);
+        assert!(path_payload(&c.config, c.remote, true).is_err());
+        c.config.mtu = 1284;
+        assert_eq!(path_payload(&c.config, c.remote, true).unwrap(), 1200);
     }
 
     #[test]

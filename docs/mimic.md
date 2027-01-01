@@ -5,7 +5,7 @@ Linux 和 macOS 的 Seeker 客户端可以直接生成与 [Mimic](https://github
 ```text
 Hy2 / QUIC 数据报
   → Salamander（可选）
-  → 用户态 Mimic 状态机、padding、IPv4/TCP 校验和
+  → 用户态 Mimic 状态机、padding、IPv4 或 IPv6 的 TCP 校验和
   → 独立 TUN / utun
   → 系统 IP 转发、NAT
   → 服务端 Mimic
@@ -37,16 +37,16 @@ servers:
 - `enabled` 默认 `false`；未配置时仍走原有 UDP 传输。
 - `xdpMode` 是官方 eBPF 客户端的挂载选项，Seeker 用户态实现无需配置此项。
 - `padding` 默认 `0`，接受整数 `0..16` 或字符串 `random`，须与服务端 Mimic 设置一致。
-- `mtu` 是外层 IP MTU，默认 `1500`，接受 `1280..9000`。客户端会扣除 IPv4/TCP、padding 和 Salamander 开销，并限制 QUIC 路径 MTU 探测上限。
-- 每个连接使用独立的虚拟 `/30` 子网，取自 `198.19.0.0/16`。请为 Mimic 保留此地址段，避免与现有 VPN、路由或 Fake-IP 地址池重叠。
+- `mtu` 是外层 IP MTU，默认 `1500`，接受 `1280..9000`。IPv4 和 IPv6 的 IP/TCP 基础头分别占 40 和 60 字节。扣除报头、padding 和 Salamander 的开销后，至少要为 QUIC 保留 1200 字节。IPv6 同时启用 16 字节 padding 和 Salamander 时，最小 MTU 为 1284。
+- 每个连接占用独立的虚拟子网。IPv4 从 `198.19.0.0/16` 分配 /30，IPv6 从 `fd73:6565:6b65:7200::/64` 分配 /112。请避开与已有 VPN、路由或虚拟 DNS 地址池重叠的网段。
 
-目前外层只支持 IPv4 服务器地址，代理目标仍可使用域名或 IPv6。此实现是客户端；服务端需要单独部署并配置兼容的 Mimic。服务端可继续使用官方的 eBPF 实现。
+外层自动跟随服务器地址选择 IPv4 或 IPv6，独立于主 TUN 的 `tun_ipv6` 开关。将示例的 `addr` 改为 `'[2001:db8::10]:443'` 即可指定 IPv6 节点，请替换为实际可达的服务器地址并设置对应的 `sni`。服务端也需要在该地址族和端口上启用兼容的 Mimic。
 
 ## 系统要求与清理
 
-以 root 身份运行 Seeker。Linux 需要可用的 `/dev/net/tun`、`ip`、`iptables`、`sysctl`；容器还需要对应的 TUN 设备与网络管理权限。macOS 使用 `utun`、`route`、`pfctl`、`sysctl`，要求现有 PF 主规则中保留标准的 `com.apple/*` filter anchor 和 NAT anchor。
+以 root 身份运行 Seeker。Linux 需要可用的 `/dev/net/tun`、`ip`、`iptables`（IPv6 使用 `ip6tables`）、`sysctl`；容器还需要对应的 TUN 设备与网络管理权限。macOS 使用 `utun`、`route`、`pfctl`、`sysctl`，要求现有 PF 主规则中保留标准的 `com.apple/*` filter anchor 和 NAT anchor。
 
-Seeker 为虚拟地址到指定服务器 TCP 端口添加 NAT 和转发规则。macOS 使用独立的 `com.apple/seeker-mimic-*` PF anchor 和 PF enable 引用，不重载主规则集。正常退出、握手失败及重连时，移除自己的规则、关闭接口并释放转发设置引用。最后一个 Mimic 连接关闭时恢复原有的 IP 转发开关。`SIGKILL`、进程崩溃或断电无法执行清理；可能需要管理员删除遗留的 iptables 规则／PF anchor，并恢复转发设置。
+Seeker 为虚拟地址到指定服务器 TCP 端口添加 NAT 和转发规则。macOS 使用独立的 `com.apple/seeker-mimic-*` PF anchor 和 PF enable 引用，不重载主规则集。正常退出、握手失败及重连时，移除自己的规则、关闭接口并释放转发设置引用。IPv4 和 IPv6 分别统计连接数，各地址族的最后一个连接关闭时恢复相应的转发开关。`SIGKILL`、进程崩溃或断电无法执行清理；可能需要管理员删除遗留的 iptables 规则／PF anchor，并恢复转发设置。
 
 macOS PF 会保留已经清空的 anchor 名称；Seeker 按 utun 名复用这些空 anchor，避免重启时按进程号不断累积名称。
 
@@ -66,9 +66,12 @@ cargo check -p seeker
 ```sh
 cargo build -p hysteria2_client --example mimic_probe
 sudo target/debug/examples/mimic_probe echo SERVER_IPV4:4443
+sudo target/debug/examples/mimic_probe echo '[2001:db8::10]:4443'
 sudo env MIMIC_BULK_MIB=64 target/debug/examples/mimic_probe hy2 SERVER_IPV4:4444
 sudo env MIMIC_PADDING=random target/debug/examples/mimic_probe hy2 SERVER_IPV4:4444 SALAMANDER_PASSWORD
 ```
+
+IPv6 示例使用文档保留地址，请替换为服务端地址。
 
 `echo` 检查 0、1、2、11、12、13、100、1200 字节及 MTU 边界的数据报。`hy2` 检查并发调用复用同一个 QUIC 连接、Hy2 认证、TCP 和 UDP 回显；设置 `MIMIC_BULK_MIB` 后还检查大流量逐字节一致性、4 路并发流和重连。`hy2` 模式使用测试认证密码 `mimic-test` 和自签名 TLS 证书，关闭证书校验，仅限隔离测试环境。
 
@@ -88,7 +91,7 @@ cargo test -p hysteria2_client --features integration-tests --test h3_lifecycle
 
 服务端测试前提：
 
-1. 运行 `python3 hysteria2_client/tests/mimic_services.py`，提供 UDP `4443` 回显及 Hy2 的 TCP `18080`、UDP `18081` 目标。
+1. 运行 `python3 hysteria2_client/tests/mimic_services.py`，提供 IPv4 和 IPv6 的 UDP `4443` 回显及 Hy2 的 TCP `18080`、UDP `18081` 目标。
 2. 启动官方 Hy2，监听 UDP `4444`，密码 `mimic-test`，使用测试证书；测试 Salamander 时配置同一 obfs 密码。
 3. 在实际出口网卡上启动原版 Mimic，例如 `mimic run eth0 -f local=0.0.0.0:4443 -f local=0.0.0.0:4444 --xdp-mode skb`。测试 padding 时追加 `-p 16` 或 `-p random` 并同步设置客户端 `MIMIC_PADDING`。
 4. 服务端保留默认的握手重试参数。所验证版本的 `handshake=0:3` 会令服务端半开连接超时变为 0，延迟／丢包时会错误重置连接。
@@ -96,7 +99,14 @@ cargo test -p hysteria2_client --features integration-tests --test h3_lifecycle
 
 测试前后对比接口列表、转发开关、iptables／PF 规则；错误端口的握手测试也应恢复到测试前的状态。探针直接调用生产客户端，不会启动 Seeker 的 DNS、全局代理路由或修改系统 DNS。
 
-## 本次验证记录（2026-10-30）
+在隔离的 Linux 或 macOS 测试环境中，按上述步骤在对端同时启动 IPv4 和 IPv6 服务，用具备 TUN 和网络配置权限的账号执行以下集成测试。请将示例地址替换为测试节点。测试会校验两种外层地址下的 Hy2 认证、TCP 回显和双栈 UDP 回显。服务端启用 Salamander 时同时设置环境变量 `MIMIC_TEST_SALAMANDER`。测试使用文档中的本地测试证书、固定测试密码和默认 padding。
+
+```sh
+MIMIC_TEST_IPV4=192.0.2.2:4444 MIMIC_TEST_IPV6='[2001:db8::2]:4444' \
+  cargo test -p hysteria2_client --features integration-tests --test mimic_interop -- --ignored
+```
+
+## 原有 IPv4 验证记录（2026-10-30）
 
 参考服务端：Mimic `c8d46732c84808beba2cd85d1161da0f78ac9e0b`、官方 Hy2 `v2.10.0`。macOS ARM64 为本机实测，Linux ARM64 为独立容器／网络命名空间实测；Linux 客户端没有挂载 eBPF 程序，外层没有内核 TCP 连接。
 

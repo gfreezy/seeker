@@ -257,10 +257,11 @@ impl GroupServersChooser {
     pub async fn candidate_udp_socket(
         &self,
         action: Action,
+        destination: std::net::SocketAddr,
     ) -> std::io::Result<CandidateUdpSocket> {
         let (socket, proxy_group_name, server_config) = match action {
             Action::Direct => (
-                ProxyUdpSocket::new(None, self.dns_client.clone()).await?,
+                ProxyUdpSocket::new(None, self.dns_client.clone(), destination).await?,
                 "".to_string(),
                 None,
             ),
@@ -272,7 +273,8 @@ impl GroupServersChooser {
                     )));
                 };
                 tracing::info!(group = self.name, "Using server: {}", config.addr());
-                let socket = ProxyUdpSocket::new(Some(&config), self.dns_client.clone()).await;
+                let socket =
+                    ProxyUdpSocket::new(Some(&config), self.dns_client.clone(), destination).await;
                 if socket.is_err() {
                     let failures = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
                     tracing::info!(

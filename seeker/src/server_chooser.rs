@@ -127,10 +127,12 @@ impl ServerChooser {
     pub async fn candidate_udp_socket(
         &self,
         action: Action,
+        destination: std::net::SocketAddr,
     ) -> std::io::Result<CandidateUdpSocket> {
         let socket = match &action {
             Action::Direct => {
-                let udp_socket = ProxyUdpSocket::new(None, self.dns_client.clone()).await?;
+                let udp_socket =
+                    ProxyUdpSocket::new(None, self.dns_client.clone(), destination).await?;
                 CandidateUdpSocket {
                     socket: udp_socket,
                     proxy_group_name: "".to_string(),
@@ -145,7 +147,9 @@ impl ServerChooser {
                     ));
                 };
 
-                chooser.candidate_udp_socket(action.clone()).await?
+                chooser
+                    .candidate_udp_socket(action.clone(), destination)
+                    .await?
             }
             _ => unreachable!(),
         };

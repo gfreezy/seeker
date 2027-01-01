@@ -1,5 +1,8 @@
 #![cfg(feature = "integration-tests")]
 
+#[path = "../../tests/support/udp.rs"]
+mod dns;
+
 use config::Address;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -142,22 +145,6 @@ async fn start_vless_vision_server_async(port: u16) -> TestContainer {
         .expect("failed to spawn blocking task for vision container start");
     wait_port_listening(port, Duration::from_secs(30)).await;
     TestContainer::new(container)
-}
-
-fn build_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&[0x12, 0x34]);
-    buf.extend_from_slice(&[0x01, 0x00]);
-    buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    for label in domain.split('.') {
-        buf.push(label.len() as u8);
-        buf.extend_from_slice(label.as_bytes());
-    }
-    buf.push(0x00);
-    buf.push((qtype >> 8) as u8);
-    buf.push(qtype as u8);
-    buf.extend_from_slice(&[0x00, 0x01]);
-    buf
 }
 
 /// Start an Xray VLESS server container on the given port.
@@ -304,29 +291,20 @@ async fn test_vless_udp_dns_query() {
     .expect("connection timed out")
     .expect("UDP socket creation failed");
 
-    let dns_query = build_dns_query("baidu.com", 1);
-    let dns_server: SocketAddr = "114.114.114.114:53".parse().unwrap();
-
-    udp.send_to(&dns_query, dns_server)
-        .await
-        .expect("send DNS query failed");
-
-    let mut buf = [0u8; 512];
-    match tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await {
-        Ok(Ok((n, from))) => {
-            println!("DNS response: {n} bytes from {from}");
-            assert!(n > 12, "DNS response too short");
-            assert_eq!(buf[0], dns_query[0]);
-            assert_eq!(buf[1], dns_query[1]);
-            assert!(buf[2] & 0x80 != 0, "expected DNS response (QR=1)");
-        }
-        Ok(Err(e)) => {
-            println!("SKIP: UDP recv_from failed (may not be supported in this environment): {e}");
-        }
-        Err(_) => {
-            println!("SKIP: UDP DNS query timed out");
-        }
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        udp.send_to(dns::QUERY, target)
+            .await
+            .expect("send DNS query");
+        let expected = dns::answer(&server).await.expect("answer DNS query");
+        let mut buf = [0; 512];
+        let (n, source) = udp.recv_from(&mut buf).await.expect("receive DNS response");
+        assert_eq!(source, target);
+        assert_eq!(&buf[..n], expected);
+    })
+    .await
+    .expect("UDP DNS round trip timed out");
 
     container.cleanup().await;
 }

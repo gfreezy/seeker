@@ -94,11 +94,19 @@ impl DnsNetworkClient {
     pub async fn run(&self) -> Result<()> {
         let addr = format!("0.0.0.0:{}", self.port);
         let socket = Arc::new(UdpSocket::bind(addr).await?);
+        let socket_v6 = match UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, self.port)).await {
+            Ok(socket) => Some(Arc::new(socket)),
+            Err(e) => {
+                tracing::debug!(?e, "IPv6 DNS client socket unavailable");
+                None
+            }
+        };
         let req_resp_map: Arc<Mutex<HashMap<u16, oneshot::Sender<DnsPacket>>>> =
             Arc::new(Mutex::new(HashMap::with_capacity(10)));
 
         let req_resp_map2 = req_resp_map.clone();
         let socket2 = socket.clone();
+        let read_v6 = socket_v6.clone();
         let t2 = self.timeout;
 
         let read_task = async move {
@@ -106,7 +114,19 @@ impl DnsNetworkClient {
             let mut res_buffer = BytePacketBuffer::new();
             loop {
                 res_buffer.seek(0)?;
-                let (size, src) = socket2.recv_from(&mut res_buffer.buf).await?;
+                let socket = if let Some(v6) = &read_v6 {
+                    tokio::select! {
+                        ready = socket2.readable() => { ready?; &socket2 }
+                        ready = v6.readable() => { ready?; v6 }
+                    }
+                } else {
+                    &socket2
+                };
+                let (size, src) = match socket.try_recv_from(&mut res_buffer.buf) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                };
                 trace!(size = size, src = ?src, "recv dns packet from udp");
                 assert!(res_buffer.buf.len() >= size);
 
@@ -115,7 +135,7 @@ impl DnsNetworkClient {
                 if let Ok(packet) = DnsPacket::from_buffer(&mut res_buffer) {
                     let resp = { req_resp_map2.lock().await.remove(&packet.header.id) };
                     if let Some(resp) = resp {
-                        resp.send(packet).expect("send error");
+                        let _ = resp.send(packet);
                     }
                 } else {
                     error!("invalid udp packet");
@@ -135,17 +155,23 @@ impl DnsNetworkClient {
                 let server = (req.server.0.as_str(), req.server.1);
                 req_buffer.seek(0)?;
                 req.packet.write(&mut req_buffer, 512)?;
-                let size = timeout(
-                    t2,
-                    socket.send_to(&req_buffer.buf[0..req_buffer.pos], server),
-                )
-                .await?;
-                assert_eq!(size?, req_buffer.pos);
-                {
-                    req_resp_map
-                        .lock()
-                        .await
-                        .insert(req.packet.header.id, req.resp);
+                let socket = if server.0.parse::<std::net::Ipv6Addr>().is_ok() {
+                    let Some(v6) = &socket_v6 else { continue };
+                    v6
+                } else {
+                    &socket
+                };
+                let id = req.packet.header.id;
+                req_resp_map.lock().await.insert(id, req.resp);
+                if !matches!(
+                    timeout(
+                        t2,
+                        socket.send_to(&req_buffer.buf[..req_buffer.pos], server)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    req_resp_map.lock().await.remove(&id);
                 }
             }
             Ok::<(), Error>(())
@@ -298,26 +324,54 @@ pub mod tests {
     }
 
     #[tokio::test]
-    pub async fn test_udp_client() {
-        let client = DnsNetworkClient::new(31456, Duration::from_secs(3)).await;
-        let dns = std::env::var("DNS").unwrap_or_else(|_| "223.5.5.5".to_string());
+    async fn test_udp_client() {
+        use crate::dns::protocol::TransientTtl;
+        use std::net::{Ipv4Addr, Ipv6Addr};
 
-        let res = timeout(
-            Duration::from_secs(3),
-            client.send_udp_query("baidu.com", QueryType::A, (&dns, 53), true),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(res.questions[0].name, "baidu.com");
-        assert!(!res.answers.is_empty());
-
-        match res.answers[0] {
-            DnsRecord::A { ref domain, .. } => {
-                assert_eq!("baidu.com", domain);
-            }
-            _ => panic!(),
+        let client = DnsNetworkClient::new(0, Duration::from_secs(3)).await;
+        for (ip, qtype, answer) in [
+            (
+                "127.0.0.1",
+                QueryType::A,
+                DnsRecord::A {
+                    domain: "local.test".into(),
+                    addr: Ipv4Addr::LOCALHOST,
+                    ttl: TransientTtl(60),
+                },
+            ),
+            (
+                "::1",
+                QueryType::AAAA,
+                DnsRecord::AAAA {
+                    domain: "local.test".into(),
+                    addr: Ipv6Addr::LOCALHOST,
+                    ttl: TransientTtl(60),
+                },
+            ),
+        ] {
+            let server = UdpSocket::bind((ip, 0)).await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let reply = async {
+                let mut buf = BytePacketBuffer::new();
+                let (_, peer) = server.recv_from(&mut buf.buf).await.unwrap();
+                assert_eq!(peer.ip(), addr.ip());
+                let mut request = DnsPacket::from_buffer(&mut buf).unwrap();
+                assert_eq!(request.questions[0].name, "local.test");
+                assert_eq!(request.questions[0].qtype, qtype);
+                request.header.response = true;
+                request.answers.push(answer.clone());
+                let mut response = BytePacketBuffer::new();
+                request.write(&mut response, 512).unwrap();
+                server
+                    .send_to(&response.buf[..response.pos], peer)
+                    .await
+                    .unwrap();
+            };
+            let query = client.send_udp_query("local.test", qtype, (ip, addr.port()), true);
+            let (res, ()) = timeout(Duration::from_secs(5), async { tokio::join!(query, reply) })
+                .await
+                .unwrap();
+            assert_eq!(res.unwrap().answers, vec![answer]);
         }
     }
 }

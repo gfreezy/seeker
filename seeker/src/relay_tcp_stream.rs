@@ -98,11 +98,17 @@ async fn choose_proxy_tcp_stream(
     )
     .await?;
     trace!(?action, "selected action");
+    // Direct connections must use the same IP that matched the routing rules.
+    let target = if action == config::rule::Action::Direct {
+        Address::SocketAddress(sock_addr)
+    } else {
+        remote_addr.clone()
+    };
 
     Ok(retry_timeout!(
         config.connect_timeout,
         config.max_connect_errors,
-        server_chooser.candidate_tcp_stream(remote_addr.clone(), action.clone())
+        server_chooser.candidate_tcp_stream(target.clone(), action.clone())
     )
     .await?)
 }

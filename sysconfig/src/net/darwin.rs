@@ -81,7 +81,8 @@ pub fn setup_ip(tun_name: &str, ip: &str, cidr: &str, additional_cidrs: Vec<Stri
 }
 
 fn get_primary_network() -> Option<String> {
-    let route_ret = try_run_cmd("route", &["-n", "get", "0.0.0.0"])?;
+    let route_ret = try_run_cmd("route", &["-n", "get", "0.0.0.0"])
+        .or_else(|| try_run_cmd("route", &["-n", "get", "-inet6", "default"]))?;
     let device = route_ret
         .lines()
         .find(|l| l.contains("interface:"))
@@ -121,7 +122,7 @@ fn get_manual_dns(network: &str) -> Vec<String> {
 }
 
 fn set_dns(network: &str, dns: &[String]) {
-    let mut args = vec!["-setdnsservers", network, "127.0.0.1"];
+    let mut args = vec!["-setdnsservers", network];
     args.extend(dns.iter().map(String::as_str));
 
     if try_run_cmd("networksetup", &args).is_none() {
@@ -181,7 +182,7 @@ fn parse_scutil_dns(lines: &str) -> Vec<String> {
         if !l.trim().starts_with("nameserver[") {
             continue;
         }
-        let Some(ip) = l.split(':').nth(1) else {
+        let Some((_, ip)) = l.split_once(':') else {
             continue;
         };
         let Ok(ip) = ip.trim().parse::<IpAddr>() else {
@@ -198,6 +199,14 @@ fn parse_scutil_dns(lines: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_ipv6_nameservers() {
+        assert_eq!(
+            parse_scutil_dns("nameserver[0] : 2001:db8::53\nnameserver[1] : ::1"),
+            vec!["2001:db8::53", "::1"]
+        );
+    }
 
     #[test]
     fn test_parse_scutil_dns() {

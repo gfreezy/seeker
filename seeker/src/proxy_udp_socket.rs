@@ -41,7 +41,11 @@ pub struct ProxyUdpSocket {
 }
 
 impl ProxyUdpSocket {
-    pub async fn new(config: Option<&ServerConfig>, dns_client: DnsClient) -> io::Result<Self> {
+    pub async fn new(
+        config: Option<&ServerConfig>,
+        dns_client: DnsClient,
+        destination: SocketAddr,
+    ) -> io::Result<Self> {
         let socket = if let Some(config) = config {
             match config.protocol() {
                 ServerProtocol::Socks5 => {
@@ -99,7 +103,9 @@ impl ProxyUdpSocket {
                 }
             }
         } else {
-            ProxyUdpSocketInner::Direct(Arc::new(UdpSocket::bind("0.0.0.0:0").await?))
+            ProxyUdpSocketInner::Direct(Arc::new(
+                UdpSocket::bind(config::wildcard_for(destination)).await?,
+            ))
         };
         let listener: Option<Arc<dyn ProxyConnectionEventListener + Send + Sync>> =
             Some(Arc::new(StoreListener));
@@ -241,5 +247,27 @@ impl ProxyConnection for ProxyUdpSocket {
 
     fn sent_bytes(&self) -> usize {
         self.traffic.sent_bytes()
+    }
+}
+
+#[cfg(test)]
+mod dual_stack_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_udp_ipv6_loopback() {
+        store::Store::setup_global_for_test();
+        let echo = UdpSocket::bind("[::1]:0").await.unwrap();
+        let dest = echo.local_addr().unwrap();
+        let dns = DnsClient::new(&[], std::time::Duration::from_secs(1)).await;
+        let socket = ProxyUdpSocket::new(None, dns, dest).await.unwrap();
+        socket.send_to(b"ipv6", dest).await.unwrap();
+        let mut buf = [0; 16];
+        let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ipv6");
+        echo.send_to(b"pong", src).await.unwrap();
+        let (n, src) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(src, dest);
+        assert_eq!(&buf[..n], b"pong");
     }
 }

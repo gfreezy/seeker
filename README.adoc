@@ -78,7 +78,7 @@ sudo seeker --config-url https://pastebin.com/raw/config --key encrypt-key
 sudo seeker --config path/to/config.yml --encrypt --key encrypt-key
 ----
 
-2. `seeker` 启动的时候会自动将本机 DNS 修改为 `127.0.0.1`，退出的时候将 DNS 设置为默认值
+2. `seeker` 启动时会将本机 DNS 修改为 `dns_listens` 对应的地址，退出的时候将 DNS 设置为默认值
 
 == Config
 
@@ -91,7 +91,34 @@ sudo seeker --config path/to/config.yml --encrypt --key encrypt-key
 * `tun_name` 可选；不设置或留空时由系统自动选择空闲设备。显式设置时，请确保系统没有重复的设备名。
 * 确保 TUN 的网络 `tun_ip` 和 `tun_cidr` 与当前所处网络环境不在一个网段
 * `seeker` 支持 socks5 代理、http 代理、shadowsocks 代理、Hysteria2、Trojan、VMess 和 VLESS 代理。
-* `redir` 模式下使用 iptables 的 redirect 功能，只支持 tcp 流量。
+* Linux 的 `redir_mode` 模式通过 Netfilter 的 REDIRECT 功能转发 TCP。
+
+=== IPv6 双栈
+
+给 `tun_ipv6` 指定接口地址和前缀即可启用双栈。请选用与本机、局域网及其他 VPN 路由均不重叠的独立 ULA 网段。首次启用或更换地址后重启 Seeker。
+
+[source,yaml]
+----
+tun_ipv6: 'fd12:3456:789a::1/96'
+dns_listens:
+  - '127.0.0.1:53'
+  - '[::1]:53'
+----
+
+客户端通过 IPv4 或 IPv6 查询 DNS 都可以获得 A 和 AAAA 记录。启用 `tun_bypass_direct` 时，直连域名使用上游真实地址。代理域名的虚拟 AAAA 地址低 32 位复用已有的 A 记录映射。省略 `tun_ipv6` 时维持原来的 IPv4 模式。前缀长度支持 1 到 96，建议使用 /96，接口地址以 `::1` 结尾。接口地址的低 32 位需要小于 `dns_start_ip` 对应的数值，以便为虚拟地址池留出空间。
+
+* IPv6 地址与端口写成 `[2001:db8::1]:1080`。单独填写 `server` 和 `port` 时可直接写 `server: '2001:db8::1'`。
+* `dns_servers` 支持 `'[2001:db8::53]:53'` 和 `'tcp://[2001:db8::53]:53'`，示例地址请替换为可达的 DNS 服务器。
+* `IP-CIDR` 可匹配两个地址族，`IP-CIDR6` 专用于 IPv6。例如将 `'IP-CIDR6,2001:db8:1234::/48,PROXY'` 放在 `MATCH` 前，可把发往该网段的 TCP 和 UDP 流量交给 TUN。域名规则和 GEOIP 规则沿用原有顺序。
+* ICMPv6 Echo 需要原始套接字权限，目标域名需要有真实 AAAA 记录。
+
+==== Linux TCP 重定向
+
+设置 `redir_mode: true` 和 `tun_ipv6: 'fd12:3456:789a::1/96'`，并安装支持 NAT REDIRECT 的 `iptables` 和 `ip6tables`。请让客户端使用 Seeker DNS，并通过这台 Linux 主机路由两个虚拟地址段。IPv4 规则使用 `tun_cidr`，IPv6 规则只接管 `tun_ipv6` 所在的 /96 虚拟地址池。两组规则都作用于 `nat/PREROUTING` 收到的 TCP 连接。本机 OUTPUT 流量、UDP 和 ICMP 仍需使用 TUN 模式。
+
+==== Hysteria2 Mimic 节点
+
+Mimic 根据服务器地址自动选择外层协议，独立于 `tun_ipv6`。IPv6 节点示例见 link:docs/mimic.md[Mimic 配置与验证]。
 
 === 服务器配置格式
 
@@ -643,6 +670,20 @@ docker run -v $PWD:/volume --rm -t clux/muslrust cargo build --release
 
 会在 `target/x86_64-unknown-linux-musl/release` 目录下生成 `seeker` 文件。
 
+
+== 双栈集成测试
+
+在 Linux 上启动 Docker，确保宿主机能访问 `127.0.0.1` 和 `::1`。测试容器使用 host 网络，代理节点和回显目标分别绑定本地随机端口。单独运行代理矩阵和运行整个工作区的命令如下。
+
+[source,shell]
+----
+cargo test -p seeker --bin seeker --features integration-tests dual_stack_tests:: -- --nocapture
+cargo test --workspace --features integration-tests
+----
+
+HTTP、HTTPS、SOCKS5、Shadowsocks、Hysteria2、Trojan、VMess 和 VLESS 都测试了 IPv4／IPv6 节点到 IPv4／IPv6 目标的四种 TCP 组合。SOCKS5、Shadowsocks、Hysteria2、Trojan 和 VLESS 还会逐包验证 UDP 回显和来源地址。HTTPS 使用测试专用 TLS 连接器接受容器的自签名证书。
+
+Linux 运行 `bash tests/redir.sh` 会通过 sudo 在独立网络命名空间验证双栈 REDIRECT、原始目的地址和规则清理。需要 iproute2、iptables、ip6tables 和 Python 3。Mimic 实机互通测试需要独立对端，运行方法见 link:docs/mimic.md[Mimic 配置与验证]。
 
 == ICMP (Ping) 支持
 `seeker` 支持 ICMP Echo Request（ping）的透明代理。由于 `seeker` 使用 Fake IP 模式，直接 ping 域名会 ping 到 Fake IP（如 `11.0.0.x`），无法得到真实的 ping 结果。

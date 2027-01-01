@@ -5,8 +5,8 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use std::any::Any;
-use std::io;
-use std::io::Result;
+use std::io::{self, Result};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use store::Store;
 use tracing::debug;
@@ -21,6 +21,7 @@ pub struct RuleBasedDnsResolver {
 
 struct Inner {
     hosts: Hosts,
+    tun_ipv6: Option<Ipv6Addr>,
     rules: ProxyRules,
     bypass_direct: bool,
     resolver: TokioResolver,
@@ -28,10 +29,20 @@ struct Inner {
 
 impl RuleBasedDnsResolver {
     pub async fn new(bypass_direct: bool, rules: ProxyRules, resolver: TokioResolver) -> Self {
+        Self::new_with_ipv6(bypass_direct, rules, resolver, None).await
+    }
+
+    pub async fn new_with_ipv6(
+        bypass_direct: bool,
+        rules: ProxyRules,
+        resolver: TokioResolver,
+        tun_ipv6: Option<Ipv6Addr>,
+    ) -> Self {
         RuleBasedDnsResolver {
             inner: Arc::new(Inner {
                 hosts: Hosts::load().expect("load /etc/hosts"),
                 rules,
+                tun_ipv6,
                 bypass_direct,
                 resolver,
             }),
@@ -39,19 +50,27 @@ impl RuleBasedDnsResolver {
     }
 
     pub fn lookup_host(&self, addr: &str) -> Option<String> {
-        let host = Store::global()
-            .get_host_by_ipv4(addr.parse().expect("invalid addr"))
-            .expect("get host");
+        self.lookup_ip(addr.parse().ok()?)
+    }
+
+    pub fn lookup_ip(&self, addr: IpAddr) -> Option<String> {
+        let ip = match addr {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(ip) => {
+                let base = self.inner.tun_ipv6?;
+                if ip.octets()[..12] != base.octets()[..12] || ip == base {
+                    return None;
+                }
+                Ipv4Addr::from(ip.to_bits() as u32)
+            }
+        };
+        let host = Store::global().get_host_by_ipv4(ip).ok()??;
         debug!("lookup host: {:?}, addr: {:?}", host, addr);
-        host
+        Some(host)
     }
 
     async fn resolve_real(&self, domain: &str, qtype: QueryType) -> Result<DnsPacket> {
         let mut packet = DnsPacket::new();
-        // AAAA record is not supported yet.
-        if qtype == QueryType::AAAA {
-            return Ok(packet);
-        }
         let lookup = self
             .inner
             .resolver
@@ -135,73 +154,65 @@ impl RuleBasedDnsResolver {
     }
 
     async fn resolve(&self, domain: &str, qtype: QueryType) -> Result<DnsPacket> {
-        // We only support A record for now, for other records, we just forward them to upstream.
-        if !matches!(qtype, QueryType::A) {
-            return self.resolve_real(domain, qtype).await;
-        }
-
         let mut packet = DnsPacket::new();
-
-        // lookup /etc/hosts
-        if let Some(ip) = self.inner.hosts.get(domain) {
-            packet.answers.push(DnsRecord::A {
-                domain: domain.to_string(),
-                addr: ip,
-                ttl: TransientTtl(3),
-            });
-            debug!(
-                "lookup host for /etc/hosts domain: {}, ip: {:?}",
-                domain, ip
-            );
+        let local = match qtype {
+            QueryType::A => self.inner.hosts.get(domain).map(IpAddr::V4),
+            QueryType::AAAA if self.inner.tun_ipv6.is_none() => return Ok(packet),
+            QueryType::AAAA => self.inner.hosts.get_ipv6(domain).map(IpAddr::V6),
+            _ => return self.resolve_real(domain, qtype).await,
+        };
+        if let Some(ip) = local {
+            packet.answers.push(address_record(domain, ip));
+            return Ok(packet);
+        }
+        // A hosts entry is authoritative even if the other family is missing.
+        if self.inner.hosts.get(domain).is_some() || self.inner.hosts.get_ipv6(domain).is_some() {
             return Ok(packet);
         }
 
-        // direct traffic bypass tun.
-        let bypass_direct = self.inner.bypass_direct;
-        let mut real_packet: Result<DnsPacket> = Err(io::Error::other("real packet not found"));
-        // lookup real ip
-        let ip = if bypass_direct {
-            // resolve real ip only when `bypass_direct` is false.
-            real_packet = self.resolve_real(domain, qtype).await;
-            if let Ok(p) = &real_packet {
-                p.answers
-                    .iter()
-                    .filter_map(|record| {
-                        if let DnsRecord::A { addr, .. } = record {
-                            Some(std::net::IpAddr::V4(*addr))
-                        } else {
-                            None
-                        }
-                    })
-                    .next()
-            } else {
-                None
-            }
+        let real = if self.inner.bypass_direct {
+            self.resolve_real(domain, qtype).await?
         } else {
-            None
+            DnsPacket::new()
         };
-
+        let ip = real.answers.iter().find_map(|record| match record {
+            DnsRecord::A { addr, .. } => Some(IpAddr::V4(*addr)),
+            DnsRecord::AAAA { addr, .. } => Some(IpAddr::V6(*addr)),
+            _ => None,
+        });
         match self.inner.rules.action_for_domain(Some(domain), ip) {
-            // Return real ip when `bypass_direct` is true.
-            Some(Action::Direct) if bypass_direct => {
-                tracing::info!("bypass_direct, domain: {:?}, ip: {:?}", domain, ip);
-                return real_packet;
-            }
-            // Do not return dns records when action is reject.
+            Some(Action::Direct) if self.inner.bypass_direct => return Ok(real),
             Some(Action::Reject) => return Ok(packet),
             _ => {}
-        };
+        }
 
-        let ip = Store::global()
+        // The low 32 bits reuse the persistent A mapping, so A/AAAA
+        // queries in either order share one allocation and reverse lookup.
+        let v4 = Store::global()
             .get_ipv4_by_host(domain)
-            .expect("get domain");
-        packet.answers.push(DnsRecord::A {
-            domain: domain.to_string(),
-            addr: ip,
-            ttl: TransientTtl(3),
-        });
-        tracing::info!("lookup domain: {:?}, ip: {:?}", domain, ip);
+            .map_err(io::Error::other)?;
+        let ip = match (qtype, self.inner.tun_ipv6) {
+            (QueryType::AAAA, Some(base)) => {
+                let prefix = base.to_bits() & !(u32::MAX as u128);
+                let addr = Ipv6Addr::from(prefix | u128::from(v4.to_bits()));
+                if addr == base {
+                    return Err(io::Error::other("fake AAAA conflicts with TUN address"));
+                }
+                IpAddr::V6(addr)
+            }
+            _ => IpAddr::V4(v4),
+        };
+        packet.answers.push(address_record(domain, ip));
         Ok(packet)
+    }
+}
+
+fn address_record(domain: &str, ip: IpAddr) -> DnsRecord {
+    let domain = domain.to_owned();
+    let ttl = TransientTtl(3);
+    match ip {
+        IpAddr::V4(addr) => DnsRecord::A { domain, addr, ttl },
+        IpAddr::V6(addr) => DnsRecord::AAAA { domain, addr, ttl },
     }
 }
 
@@ -221,6 +232,117 @@ mod tests {
     use super::*;
     use crate::tests::new_resolver;
     use config::rule::Rule;
+
+    #[test]
+    fn ipv6_upstream_and_direct_cidr() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::Record;
+        tokio_test::block_on(async {
+            let socket = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let upstream = new_resolver(addr.ip().to_string(), addr.port()).await;
+            let expected: Ipv6Addr = "2001:db8::123".parse().unwrap();
+            let server = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let mut message = Message::from_vec(&buf[..n]).unwrap();
+                let query = message.queries()[0].clone();
+                assert_eq!(query.query_type(), RecordType::AAAA);
+                message
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true)
+                    .add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        60,
+                        RData::AAAA(AAAA(expected)),
+                    ));
+                socket
+                    .send_to(&message.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            });
+            let rules = ProxyRules::new(
+                vec![
+                    "IP-CIDR6,2001:db8::/32,DIRECT".parse().unwrap(),
+                    "MATCH,REJECT".parse().unwrap(),
+                ],
+                None,
+            );
+            let resolver = RuleBasedDnsResolver::new_with_ipv6(
+                true,
+                rules,
+                upstream,
+                Some("fd12:3456::1".parse().unwrap()),
+            )
+            .await;
+            let packet = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                resolver.resolve("v6.test.", QueryType::AAAA),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.await.unwrap();
+            assert!(
+                matches!(packet.answers.as_slice(), [DnsRecord::AAAA {addr, ..}] if *addr == expected)
+            );
+        });
+    }
+
+    #[test]
+    fn dual_stack_mapping_and_rejection() {
+        Store::setup_global_for_test();
+        tokio_test::block_on(async {
+            let upstream = new_resolver("127.0.0.1".into(), 53).await;
+            let rules = ProxyRules::new(vec!["DOMAIN,blocked.test,REJECT".parse().unwrap()], None);
+            let legacy = RuleBasedDnsResolver::new(false, rules.clone(), upstream.clone()).await;
+            assert!(
+                legacy
+                    .resolve("dual.test", QueryType::AAAA)
+                    .await
+                    .unwrap()
+                    .answers
+                    .is_empty()
+            );
+            let resolver = RuleBasedDnsResolver::new_with_ipv6(
+                false,
+                rules,
+                upstream,
+                Some("fd12:3456::1".parse().unwrap()),
+            )
+            .await;
+            let v6 = resolver
+                .resolve("dual.test", QueryType::AAAA)
+                .await
+                .unwrap();
+            let v4 = resolver.resolve("dual.test", QueryType::A).await.unwrap();
+            let DnsRecord::AAAA { addr: ip6, .. } = v6.answers[0] else {
+                panic!()
+            };
+            let DnsRecord::A { addr: ip4, .. } = v4.answers[0] else {
+                panic!()
+            };
+            assert_eq!(ip6.to_bits() as u32, ip4.to_bits());
+            assert_eq!(resolver.lookup_ip(ip6.into()).as_deref(), Some("dual.test"));
+            assert_eq!(
+                resolver.lookup_ip(ip4.into()),
+                resolver.lookup_ip(ip6.into())
+            );
+            assert_eq!(
+                resolver.lookup_ip(IpAddr::V6(Ipv6Addr::from(ip6.to_bits() ^ (1 << 100)))),
+                None
+            );
+            assert_eq!(resolver.lookup_host("not an address"), None);
+            assert!(
+                resolver
+                    .resolve("blocked.test", QueryType::AAAA)
+                    .await
+                    .unwrap()
+                    .answers
+                    .is_empty()
+            );
+        });
+    }
 
     #[test]
     fn test_inner_resolve_ip_and_lookup_host() {

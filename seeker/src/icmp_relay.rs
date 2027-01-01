@@ -9,10 +9,10 @@
 //! Note: Replies come from the real IP, not the fake IP.
 
 use crate::dns_client::DnsClient;
+use dnsserver::resolver::RuleBasedDnsResolver;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::SocketAddrV4;
+use std::net::IpAddr;
 use std::sync::Arc;
-use store::Store;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tun_nat::IcmpEchoRequest;
@@ -23,19 +23,18 @@ pub struct IcmpRelay {
 }
 
 impl IcmpRelay {
-    /// Start the ICMP relay.
-    ///
-    /// # Arguments
-    /// * `request_rx` - Channel to receive ICMP Echo Requests from tun_nat
-    /// * `dns_client` - DNS client for resolving domains
-    pub fn start(
-        request_rx: crossbeam_channel::Receiver<IcmpEchoRequest>,
+    /// Keep independent sockets: lack of raw IPv6 support must not disable IPv4.
+    pub fn start<A: Copy + Into<IpAddr> + Send + 'static>(
+        local_ip: A,
+        resolver: RuleBasedDnsResolver,
         dns_client: DnsClient,
-    ) -> std::io::Result<Self> {
-        // Create raw ICMP socket for sending
-        let send_socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
-        send_socket.set_nonblocking(false)?;
-        let send_socket = Arc::new(send_socket);
+    ) -> std::io::Result<(Self, crossbeam_channel::Sender<IcmpEchoRequest<A>>)> {
+        let (domain, protocol) = match local_ip.into() {
+            IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+            IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+        };
+        let send_socket = Arc::new(Socket::new(domain, Type::RAW, Some(protocol))?);
+        let (request_tx, request_rx) = crossbeam_channel::unbounded();
 
         // Convert crossbeam receiver to tokio mpsc
         let (tx, rx) = mpsc::unbounded_channel();
@@ -51,90 +50,55 @@ impl IcmpRelay {
                 }
             })?;
 
-        let handle = tokio::spawn(Self::relay_loop(rx, dns_client, send_socket));
+        let handle = tokio::spawn(Self::relay_loop(rx, dns_client, resolver, send_socket));
 
         tracing::info!("ICMP relay started (async, direct reply mode)");
 
-        Ok(Self { handle })
+        Ok((Self { handle }, request_tx))
     }
 
-    async fn relay_loop(
-        mut request_rx: mpsc::UnboundedReceiver<IcmpEchoRequest>,
+    async fn relay_loop<A: Copy + Into<IpAddr> + Send + 'static>(
+        mut request_rx: mpsc::UnboundedReceiver<IcmpEchoRequest<A>>,
         dns_client: DnsClient,
+        resolver: RuleBasedDnsResolver,
         send_socket: Arc<Socket>,
     ) {
         while let Some(request) = request_rx.recv().await {
             let dns_client = dns_client.clone();
             let send_socket = send_socket.clone();
+            let resolver = resolver.clone();
 
             // Handle each request concurrently
             tokio::spawn(async move {
-                Self::handle_request(request, dns_client, send_socket).await;
+                Self::handle_request(request, dns_client, resolver, send_socket).await;
             });
         }
     }
 
-    async fn handle_request(
-        request: IcmpEchoRequest,
+    async fn handle_request<A: Copy + Into<IpAddr>>(
+        request: IcmpEchoRequest<A>,
         dns_client: DnsClient,
+        resolver: RuleBasedDnsResolver,
         send_socket: Arc<Socket>,
     ) {
-        tracing::debug!(
-            "ICMP relay: received request from {} to {} (ident={}, seq={})",
-            request.src_ip,
-            request.dst_ip,
+        let fake = request.dst_ip.into();
+        let Some(domain) = resolver.lookup_ip(fake).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let target = config::Address::DomainNameAddress(domain, 0);
+        let Ok(dest_addr) = dns_client.lookup_for_destination(&target, fake).await else {
+            return;
+        };
+        let real_ip = dest_addr.ip();
+        if fake.is_ipv6() != real_ip.is_ipv6() {
+            return;
+        }
+        let icmp_packet = build_icmp_echo_request(
+            real_ip.is_ipv6(),
             request.ident,
-            request.seq_no
+            request.seq_no,
+            &request.payload,
         );
-
-        // Look up domain from fake IP
-        let domain = match Store::global().get_host_by_ipv4(request.dst_ip) {
-            Ok(Some(domain)) if !domain.is_empty() => domain,
-            Ok(Some(_)) => {
-                tracing::debug!("ICMP relay: empty domain for fake IP {}", request.dst_ip);
-                return;
-            }
-            Ok(None) => {
-                tracing::debug!("ICMP relay: no domain found for fake IP {}", request.dst_ip);
-                return;
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "ICMP relay: error looking up domain for fake IP {}: {:?}",
-                    request.dst_ip,
-                    e
-                );
-                return;
-            }
-        };
-
-        // Resolve domain to real IP using async DNS lookup
-        let real_ip = match dns_client.lookup(&domain).await {
-            Ok(ip) => match ip {
-                std::net::IpAddr::V4(v4) => v4,
-                std::net::IpAddr::V6(_) => {
-                    tracing::debug!("ICMP relay: domain {} resolved to IPv6, skipping", domain);
-                    return;
-                }
-            },
-            Err(e) => {
-                tracing::warn!("ICMP relay: failed to resolve domain '{}': {:?}", domain, e);
-                return;
-            }
-        };
-
-        tracing::info!(
-            "ICMP relay: {} -> {} (fake) -> {} -> {} (real)",
-            request.src_ip,
-            request.dst_ip,
-            domain,
-            real_ip
-        );
-
-        // Build ICMP packet with original ident and seq
-        let icmp_packet = build_icmp_echo_request(request.ident, request.seq_no, &request.payload);
-        let dest_addr = SocketAddrV4::new(real_ip, 0);
-
         // Send via blocking task since socket2 is sync
         let result = tokio::task::spawn_blocking(move || {
             send_socket.send_to(&icmp_packet, &dest_addr.into())
@@ -169,26 +133,20 @@ impl Drop for IcmpRelay {
 }
 
 /// Build an ICMP Echo Request packet (without IP header - kernel adds it)
-fn build_icmp_echo_request(ident: u16, seq_no: u16, payload: &[u8]) -> Vec<u8> {
+fn build_icmp_echo_request(ipv6: bool, ident: u16, seq_no: u16, payload: &[u8]) -> Vec<u8> {
     let len = 8 + payload.len();
     let mut packet = vec![0u8; len];
 
-    packet[0] = 8; // Type = Echo Request
-    packet[1] = 0; // Code
-    packet[4] = ((ident >> 8) & 0xff) as u8;
-    packet[5] = (ident & 0xff) as u8;
-    packet[6] = ((seq_no >> 8) & 0xff) as u8;
-    packet[7] = (seq_no & 0xff) as u8;
-
-    if !payload.is_empty() {
-        packet[8..].copy_from_slice(payload);
+    packet[0] = if ipv6 { 128 } else { 8 };
+    packet[4..6].copy_from_slice(&ident.to_be_bytes());
+    packet[6..8].copy_from_slice(&seq_no.to_be_bytes());
+    packet[8..].copy_from_slice(payload);
+    // On ICMPv6 raw sockets the kernel includes its chosen source in
+    // the pseudo-header and fills the checksum before transmission.
+    if !ipv6 {
+        let checksum = calc_checksum(&packet);
+        packet[2..4].copy_from_slice(&checksum.to_be_bytes());
     }
-
-    // Calculate checksum
-    let checksum = calc_checksum(&packet);
-    packet[2] = ((checksum >> 8) & 0xff) as u8;
-    packet[3] = (checksum & 0xff) as u8;
-
     packet
 }
 
@@ -211,4 +169,16 @@ fn calc_checksum(data: &[u8]) -> u16 {
     }
 
     !sum as u16
+}
+
+#[test]
+fn ipv6_echo_header_leaves_checksum_to_kernel() {
+    assert_eq!(
+        build_icmp_echo_request(true, 0x1234, 0x5678, b"abc"),
+        b"\x80\x00\x00\x00\x12\x34\x56\x78abc"
+    );
+    assert_eq!(
+        calc_checksum(&build_icmp_echo_request(false, 1, 2, b"abc")),
+        0
+    );
 }

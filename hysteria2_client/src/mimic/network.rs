@@ -3,7 +3,7 @@
 use config::MimicConfig;
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -11,7 +11,9 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 static NEXT_NETWORK: AtomicU32 = AtomicU32::new(0);
 static NETWORKS: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-static FORWARDING: Mutex<(usize, Option<String>)> = Mutex::new((0, None));
+type ForwardState = Mutex<(usize, Option<String>)>;
+static FORWARD_V4: ForwardState = Mutex::new((0, None));
+static FORWARD_V6: ForwardState = Mutex::new((0, None));
 
 struct Subnet(u16);
 impl Subnet {
@@ -24,9 +26,7 @@ impl Subnet {
                 return Ok(Self(id));
             }
         }
-        Err(io::Error::other(
-            "mimic exhausted its virtual IPv4 subnet pool",
-        ))
+        Err(io::Error::other("mimic exhausted its virtual subnet pool"))
     }
 }
 impl Drop for Subnet {
@@ -39,9 +39,14 @@ impl Drop for Subnet {
 }
 
 #[cfg(target_os = "linux")]
-const FORWARD_KEY: &str = "net.ipv4.ip_forward";
+const IPV4_FORWARD_KEY: &str = "net.ipv4.ip_forward";
 #[cfg(target_os = "macos")]
-const FORWARD_KEY: &str = "net.inet.ip.forwarding";
+const IPV4_FORWARD_KEY: &str = "net.inet.ip.forwarding";
+
+#[cfg(target_os = "linux")]
+const IPV6_FORWARD_KEY: &str = "net.ipv6.conf.all.forwarding";
+#[cfg(target_os = "macos")]
+const IPV6_FORWARD_KEY: &str = "net.inet6.ip6.forwarding";
 
 fn command(program: &str, args: &[String], input: Option<&str>) -> io::Result<String> {
     let mut child = Command::new(program)
@@ -78,35 +83,39 @@ fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).into()).collect()
 }
 
-struct Forwarding;
+struct Forwarding {
+    key: &'static str,
+    state: &'static ForwardState,
+}
 impl Forwarding {
-    fn acquire() -> io::Result<Self> {
-        let mut state = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+    fn acquire(remote: IpAddr) -> io::Result<Self> {
+        let (key, shared) = match remote {
+            IpAddr::V4(_) => (IPV4_FORWARD_KEY, &FORWARD_V4),
+            IpAddr::V6(_) => (IPV6_FORWARD_KEY, &FORWARD_V6),
+        };
+        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == 0 {
-            let original = command("sysctl", &args(&["-n", FORWARD_KEY]), None)?
+            let original = command("sysctl", &args(&["-n", key]), None)?
                 .trim()
                 .to_string();
             if original != "1" {
-                command("sysctl", &args(&["-w", &format!("{FORWARD_KEY}=1")]), None)?;
+                command("sysctl", &args(&["-w", &format!("{key}=1")]), None)?;
             }
             state.1 = Some(original);
         }
         state.0 += 1;
-        Ok(Self)
+        Ok(Self { key, state: shared })
     }
 }
 impl Drop for Forwarding {
     fn drop(&mut self) {
-        let mut state = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+        let key = self.key;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 -= 1;
         if state.0 == 0
             && let Some(original) = state.1.take()
             && original != "1"
-            && let Err(e) = command(
-                "sysctl",
-                &args(&["-w", &format!("{FORWARD_KEY}={original}")]),
-                None,
-            )
+            && let Err(e) = command("sysctl", &args(&["-w", &format!("{key}={original}")]), None)
         {
             tracing::warn!("{e}");
         }
@@ -115,31 +124,56 @@ impl Drop for Forwarding {
 
 pub struct Network {
     pub device: Arc<AsyncDevice>,
-    pub local: Ipv4Addr,
+    pub local: IpAddr,
     cleanup: Vec<(&'static str, Vec<String>)>,
     _forwarding: Forwarding,
     _subnet: Subnet,
 }
 
+// The host owns the gateway, while packets returned for the peer must
+// follow the connected route back through the dedicated TUN.
+fn subnet_addresses(id: u16, ipv6: bool) -> (IpAddr, IpAddr) {
+    if ipv6 {
+        let base = Ipv6Addr::new(0xfd73, 0x6565, 0x6b65, 0x7200, id, 0, 0, 0).to_bits();
+        (
+            Ipv6Addr::from(base + 1).into(),
+            Ipv6Addr::from(base + 2).into(),
+        )
+    } else {
+        let subnet = u32::from(id) * 4;
+        let base = Ipv4Addr::new(198, 19, 0, 0).to_bits() + subnet;
+        (
+            Ipv4Addr::from(base + 1).into(),
+            Ipv4Addr::from(base + 2).into(),
+        )
+    }
+}
+
 impl Network {
-    pub fn open(config: &MimicConfig, remote: SocketAddrV4) -> io::Result<Self> {
+    pub fn open(config: &MimicConfig, remote: SocketAddr) -> io::Result<Self> {
         config
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if let SocketAddr::V6(v6) = remote
+            && v6.scope_id() != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mimic requires a server address without a zone identifier",
+            ));
+        }
         let interface = match &config.interface {
             Some(name) => name.clone(),
-            None => outbound_interface(*remote.ip())?,
+            None => outbound_interface(remote.ip())?,
         };
-        // Reserve one /30 per transport. The gateway belongs to the host;
-        // only Seeker owns local, the peer address, so inbound packets are
-        // forwarded to TUN instead of being delivered to the kernel TCP stack.
         let allocation = Subnet::acquire()?;
-        let subnet = allocation.0 as u32 * 4;
-        let gateway = Ipv4Addr::new(198, 19, (subnet >> 8) as u8, (subnet as u8) + 1);
-        let local = Ipv4Addr::new(198, 19, (subnet >> 8) as u8, (subnet as u8) + 2);
-        let mut builder = DeviceBuilder::new()
-            .mtu(config.mtu)
-            .ipv4(gateway, 30, Some(local));
+        let (gateway, local) = subnet_addresses(allocation.0, remote.is_ipv6());
+        let builder = DeviceBuilder::new().mtu(config.mtu);
+        let mut builder = match (gateway, local) {
+            (IpAddr::V4(gateway), IpAddr::V4(local)) => builder.ipv4(gateway, 30, Some(local)),
+            (IpAddr::V6(gateway), IpAddr::V6(_)) => builder.ipv6(gateway, 112),
+            _ => unreachable!(),
+        };
         if let Some(name) = &config.tun_name {
             builder = builder.name(name);
         }
@@ -154,7 +188,7 @@ impl Network {
             device,
             local,
             cleanup: Vec::new(),
-            _forwarding: Forwarding::acquire()?,
+            _forwarding: Forwarding::acquire(remote.ip())?,
             _subnet: allocation,
         };
         network.configure(&tun, &interface, remote)?;
@@ -163,9 +197,14 @@ impl Network {
     }
 
     #[cfg(target_os = "linux")]
-    fn configure(&mut self, tun: &str, interface: &str, remote: SocketAddrV4) -> io::Result<()> {
-        let local = format!("{}/32", self.local);
-        let remote_ip = format!("{}/32", remote.ip());
+    fn configure(&mut self, tun: &str, interface: &str, remote: SocketAddr) -> io::Result<()> {
+        let (program, prefix) = if remote.is_ipv6() {
+            ("ip6tables", 128)
+        } else {
+            ("iptables", 32)
+        };
+        let local = format!("{}/{prefix}", self.local);
+        let remote_ip = format!("{}/{prefix}", remote.ip());
         let port = remote.port().to_string();
         for rule in [
             args(&[
@@ -195,18 +234,18 @@ impl Network {
                 &port, "-j", "ACCEPT",
             ]),
         ] {
-            command("iptables", &rule, None)?;
+            command(program, &rule, None)?;
             let undo = rule
                 .into_iter()
                 .map(|s| if s == "-I" { "-D".into() } else { s })
                 .collect();
-            self.cleanup.push(("iptables", undo));
+            self.cleanup.push((program, undo));
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn configure(&mut self, tun: &str, interface: &str, remote: SocketAddrV4) -> io::Result<()> {
+    fn configure(&mut self, tun: &str, interface: &str, remote: SocketAddr) -> io::Result<()> {
         // Use the system's existing wildcard attachment points. Never replace
         // the main PF ruleset, which may belong to Internet Sharing or a VPN.
         let filters = command("pfctl", &args(&["-sr"]), None)?;
@@ -221,11 +260,12 @@ impl Network {
         // PF retains empty anchor names. Reuse the OS-unique interface name so
         // repeated daemon starts do not accumulate an anchor per process ID.
         let anchor = format!("com.apple/seeker-mimic-{tun}");
+        let family = if remote.is_ipv6() { "inet6" } else { "inet" };
         let rules = format!(
-            "nat on {interface} inet proto tcp from {local} to {ip} port {port} -> ({interface})\n\
-             pass quick on {tun} inet proto tcp from {local} to {ip} port {port} flags any keep state\n\
-             pass quick on {tun} inet proto tcp from {ip} port {port} to {local} flags any keep state\n\
-             pass out quick on {interface} inet proto tcp to {ip} port {port} flags any keep state\n",
+            "nat on {interface} {family} proto tcp from {local} to {ip} port {port} -> ({interface})\n\
+             pass quick on {tun} {family} proto tcp from {local} to {ip} port {port} flags any keep state\n\
+             pass quick on {tun} {family} proto tcp from {ip} port {port} to {local} flags any keep state\n\
+             pass out quick on {interface} {family} proto tcp to {ip} port {port} flags any keep state\n",
             local = self.local,
             ip = remote.ip(),
             port = remote.port(),
@@ -273,11 +313,16 @@ impl Drop for Network {
     }
 }
 
-fn outbound_interface(remote: Ipv4Addr) -> io::Result<String> {
+fn outbound_interface(remote: IpAddr) -> io::Result<String> {
     #[cfg(target_os = "linux")]
     let output = command(
         "ip",
-        &args(&["-4", "route", "get", &remote.to_string()]),
+        &args(&[
+            if remote.is_ipv6() { "-6" } else { "-4" },
+            "route",
+            "get",
+            &remote.to_string(),
+        ]),
         None,
     )?;
     #[cfg(target_os = "linux")]
@@ -288,7 +333,16 @@ fn outbound_interface(remote: Ipv4Addr) -> io::Result<String> {
         .find(|w| w[0] == "dev")
         .map(|w| w[1].to_string());
     #[cfg(target_os = "macos")]
-    let output = command("route", &args(&["-n", "get", &remote.to_string()]), None)?;
+    let output = command(
+        "route",
+        &args(&[
+            "-n",
+            "get",
+            if remote.is_ipv6() { "-inet6" } else { "-inet" },
+            &remote.to_string(),
+        ]),
+        None,
+    )?;
     #[cfg(target_os = "macos")]
     let interface = output.lines().find_map(|line| {
         line.trim()
@@ -298,4 +352,25 @@ fn outbound_interface(remote: Ipv4Addr) -> io::Result<String> {
     interface.ok_or_else(|| {
         io::Error::other("mimic cannot determine outbound interface; set mimic.interface")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ipv6_subnets_are_distinct_and_keep_the_gateway_on_link() {
+        for id in [0, 1, 16383] {
+            let (IpAddr::V6(gateway), IpAddr::V6(local)) = subnet_addresses(id, true) else {
+                panic!()
+            };
+            assert!(gateway.is_unique_local());
+            assert_eq!(gateway.to_bits() >> 16, local.to_bits() >> 16);
+            assert_ne!(local, gateway);
+            assert_ne!(IpAddr::V6(local), subnet_addresses(id + 1, true).1);
+        }
+        assert_eq!(
+            subnet_addresses(16383, false).1,
+            "198.19.255.254".parse::<IpAddr>().unwrap()
+        );
+    }
 }

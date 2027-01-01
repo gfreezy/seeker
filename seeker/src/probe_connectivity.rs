@@ -15,7 +15,7 @@ use crate::server_chooser::{CandidateTcpStream, ServerChooser};
 
 #[derive(Clone)]
 pub(crate) struct ProbeConnectivity {
-    map: Arc<Mutex<HashMap<Address, Action>>>,
+    map: Arc<Mutex<HashMap<(Address, bool), Action>>>,
     server_chooser: ServerChooser,
     timeout: Duration,
 }
@@ -215,23 +215,23 @@ impl ProbeConnectivity {
         addr: &Address,
         proxy_group_name: String,
     ) -> Action {
-        let prev_connectivity = self.map.lock().get(addr).cloned();
+        // A failed IPv6 probe should not change the decision for IPv4.
+        let key = (addr.clone(), sock_addr.is_ipv6());
+        let prev_connectivity = self.map.lock().get(&key).cloned();
         let server_chooser = self.server_chooser.clone();
         if let Some(result) = prev_connectivity {
             let map = self.map.clone();
             let timeout = self.timeout;
-            let addr = addr.clone();
-
             task::spawn(async move {
                 let action = Self::force_probe_connectivity(
                     server_chooser,
                     sock_addr,
-                    &addr,
+                    &key.0,
                     timeout,
                     proxy_group_name,
                 )
                 .await;
-                map.lock().insert(addr, action);
+                map.lock().insert(key, action);
             });
             result
         } else {
@@ -243,7 +243,7 @@ impl ProbeConnectivity {
                 proxy_group_name,
             )
             .await;
-            self.map.lock().insert(addr.clone(), action.clone());
+            self.map.lock().insert(key, action.clone());
             action
         }
     }

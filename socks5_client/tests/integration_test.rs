@@ -1,5 +1,8 @@
 #![cfg(feature = "integration-tests")]
 
+#[path = "../../tests/support/udp.rs"]
+mod dns;
+
 use socks5_client::{Address, Socks5TcpStream, Socks5UdpSocket};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -40,12 +43,18 @@ impl Drop for TestContainer {
 }
 
 fn start_socks5_server(port: u16) -> Container<GenericImage> {
-    GenericImage::new("serjs/go-socks5-proxy", "latest")
-        .with_wait_for(WaitFor::message_on_stderr("Start listening"))
+    let config = format!(
+        r#"{{
+            "inbounds":[{{"listen":"127.0.0.1","port":{port},"protocol":"socks",
+                "settings":{{"udp":true,"ip":"127.0.0.1"}}}}],"outbounds":[{{"protocol":"freedom"}}]
+        }}"#
+    );
+    GenericImage::new("ghcr.io/xtls/xray-core", "latest")
+        .with_wait_for(WaitFor::message_on_stdout("started"))
         .with_startup_timeout(Duration::from_secs(30))
         .with_network("host")
-        .with_env_var("PROXY_PORT", port.to_string())
-        .with_env_var("REQUIRE_AUTH", "false")
+        .with_copy_to("/usr/local/etc/xray/config.json", config.into_bytes())
+        .with_cmd(["run", "-c", "/usr/local/etc/xray/config.json"])
         .start()
         .expect("failed to start socks5 container")
 }
@@ -115,62 +124,25 @@ async fn test_socks5_udp_dns() {
 
     let proxy_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
-    let udp = match Socks5UdpSocket::new(proxy_addr).await {
-        Ok(udp) => udp,
-        Err(e) => {
-            println!("SKIP: SOCKS5 UDP ASSOCIATE not supported: {e}");
-            container.cleanup().await;
-            return;
-        }
-    };
-
-    // Build a simple DNS query for baidu.com A record
-    let dns_query = build_dns_query("baidu.com", 1);
-    let dns_server: SocketAddr = "114.114.114.114:53".parse().unwrap();
-
-    udp.send_to(&dns_query, dns_server)
+    let udp = tokio::time::timeout(Duration::from_secs(5), Socks5UdpSocket::new(proxy_addr))
         .await
-        .expect("send DNS query failed");
+        .expect("UDP ASSOCIATE timed out")
+        .expect("UDP ASSOCIATE failed");
 
-    let mut buf = [0u8; 512];
-    match tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await {
-        Ok(Ok((n, _from))) => {
-            println!("DNS response: {n} bytes");
-            assert!(n > 12, "DNS response too short");
-            assert_eq!(buf[0], dns_query[0], "transaction ID mismatch (byte 0)");
-            assert_eq!(buf[1], dns_query[1], "transaction ID mismatch (byte 1)");
-            assert!(buf[2] & 0x80 != 0, "expected DNS response (QR=1)");
-        }
-        Ok(Err(e)) => {
-            println!("SKIP: UDP recv_from failed (may not be supported): {e}");
-        }
-        Err(_) => {
-            println!("SKIP: UDP DNS query timed out");
-        }
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        udp.send_to(dns::QUERY, target)
+            .await
+            .expect("send DNS query");
+        let expected = dns::answer(&server).await.expect("answer DNS query");
+        let mut buf = [0; 512];
+        let (n, source) = udp.recv_from(&mut buf).await.expect("receive DNS response");
+        assert_eq!(source, target);
+        assert_eq!(&buf[..n], expected);
+    })
+    .await
+    .expect("UDP DNS round trip timed out");
 
     container.cleanup().await;
-}
-
-/// Build a minimal DNS query packet.
-fn build_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
-    let mut buf = Vec::new();
-    // Transaction ID
-    buf.extend_from_slice(&[0x12, 0x34]);
-    // Flags: standard query, recursion desired
-    buf.extend_from_slice(&[0x01, 0x00]);
-    // QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    // QNAME
-    for label in domain.split('.') {
-        buf.push(label.len() as u8);
-        buf.extend_from_slice(label.as_bytes());
-    }
-    buf.push(0x00); // root label
-    // QTYPE
-    buf.push((qtype >> 8) as u8);
-    buf.push(qtype as u8);
-    // QCLASS = IN
-    buf.extend_from_slice(&[0x00, 0x01]);
-    buf
 }

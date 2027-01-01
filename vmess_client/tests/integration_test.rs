@@ -252,41 +252,40 @@ async fn test_vmess_tcp_multiple_streams_gcm() {
     container.cleanup().await;
 }
 
-/// Test: raw TCP bytes read after VMess GCM handshake (debug test)
+/// Verify binary data in both directions without relying on an external HTTP service.
 #[tokio::test]
 async fn test_vmess_raw_bytes_gcm() {
     let port = next_port();
     let container = start_vmess_server_async(port).await;
-
-    let proxy_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let target = Address::DomainNameAddress("www.baidu.com".to_string(), 80);
-
-    // Connect and send handshake manually via VMessTcpStream
-    let mut stream = VMessTcpStream::connect(proxy_addr, TEST_UUID, target, "aes-128-gcm")
-        .await
-        .expect("connect failed");
-
-    // Write HTTP request
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: www.baidu.com\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("write failed");
-    stream.flush().await.expect("flush failed");
-
-    // Read everything through VMessTcpStream (includes AEAD header + GCM chunk decoding)
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    let mut buf = vec![0u8; 8192];
-    match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-        Ok(Ok(n)) => println!(
-            "RAW: read {} bytes: {:?}",
-            n,
-            String::from_utf8_lossy(&buf[..n.min(200)])
-        ),
-        Ok(Err(e)) => println!("RAW: read error: {e}"),
-        Err(_) => println!("RAW: read timed out"),
-    }
-
+    let proxy_addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Address::SocketAddress(listener.local_addr().unwrap());
+    let request: Vec<_> = (0..=u8::MAX).cycle().take(8192).collect();
+    let mut reply = request.clone();
+    reply.reverse();
+    let server = async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut buf = vec![0; request.len()];
+        socket.read_exact(&mut buf).await?;
+        assert_eq!(buf, request);
+        socket.write_all(&reply).await
+    };
+    let client = async {
+        let mut stream =
+            VMessTcpStream::connect(proxy_addr, TEST_UUID, target, "aes-128-gcm").await?;
+        stream.write_all(&request).await?;
+        stream.flush().await?;
+        let mut buf = vec![0; reply.len()];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(buf, reply);
+        std::io::Result::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(server, client)
+    })
+    .await
+    .expect("VMess binary round trip timed out")
+    .unwrap();
     container.cleanup().await;
 }
 

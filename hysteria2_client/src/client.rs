@@ -139,6 +139,7 @@ impl Hy2Client {
         ));
         client_config.transport_config(Arc::new(transport_config));
 
+        let local_addr = config::wildcard_for(self.config.server_addr);
         let endpoint = if let Some(socket) = mimic_socket {
             let runtime =
                 quinn::default_runtime().ok_or_else(|| Error::other("no async runtime found"))?;
@@ -149,7 +150,7 @@ impl Hy2Client {
             endpoint
         } else if let Some(obfs_password) = &self.config.obfs_password {
             // Use Salamander obfuscated socket
-            let std_socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(Error::other)?;
+            let std_socket = std::net::UdpSocket::bind(local_addr).map_err(Error::other)?;
 
             let salamander = SalamanderSocket::new(std_socket, obfs_password)?;
             let runtime =
@@ -164,8 +165,7 @@ impl Hy2Client {
             endpoint.set_default_client_config(client_config);
             endpoint
         } else {
-            let mut endpoint =
-                Endpoint::client("0.0.0.0:0".parse().unwrap()).map_err(Error::other)?;
+            let mut endpoint = Endpoint::client(local_addr).map_err(Error::other)?;
             endpoint.set_default_client_config(client_config);
             endpoint
         };

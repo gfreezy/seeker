@@ -4,13 +4,14 @@ use std::fmt;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::Read;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const HOSTS_PATH: &str = "/etc/hosts";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Hosts {
     map: HashMap<String, Ipv4Addr>,
+    v6: HashMap<String, Ipv6Addr>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +49,7 @@ impl Hosts {
 
     fn parse(content: &str) -> Result<Hosts, LoadHostError> {
         let mut map = HashMap::new();
+        let mut v6 = HashMap::new();
         for line in content.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -58,15 +60,26 @@ impl Hosts {
             if segments.len() < 2 {
                 continue;
             }
-            let ip: Ipv4Addr = match segments[0].parse() {
+            let ip: IpAddr = match segments[0].parse() {
                 Ok(ip) => ip,
                 Err(_) => continue,
             };
             for host in &segments[1..] {
-                map.insert((*host).to_string(), ip);
+                match ip {
+                    IpAddr::V4(ip) => {
+                        map.insert((*host).to_string(), ip);
+                    }
+                    IpAddr::V6(ip) => {
+                        v6.insert((*host).to_string(), ip);
+                    }
+                }
             }
         }
-        Ok(Hosts { map })
+        Ok(Hosts { map, v6 })
+    }
+
+    pub fn get_ipv6(&self, domain: &str) -> Option<Ipv6Addr> {
+        self.v6.get(domain).copied()
     }
 
     pub fn get(&self, domain: &str) -> Option<Ipv4Addr> {
@@ -134,8 +147,7 @@ mod tests {
             "192.168.2.111".parse().unwrap(),
         );
         map.insert("influxdb".to_string(), "192.168.2.111".parse().unwrap());
-        let expected = Hosts { map };
-        assert_eq!(hosts.map.len(), expected.map.len());
-        assert_eq!(hosts.map, expected.map);
+        assert_eq!(hosts.map, map);
+        assert_eq!(hosts.get_ipv6("localhost"), Some(Ipv6Addr::LOCALHOST));
     }
 }

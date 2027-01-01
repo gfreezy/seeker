@@ -4,6 +4,8 @@
 
 ### Added
 
+- Support IPv6 proxy endpoints and destinations, including dual-stack DNS, TUN, Linux TCP REDIRECT and Hysteria2 Mimic. Set `tun_ipv6` to enable the IPv6 virtual address pool.
+- Exercise all eight proxy protocols over IPv4 and IPv6 with local TCP targets and UDP round trips on supported protocols. Add separate Linux REDIRECT and Mimic interoperability tests.
 - Add VLESS WebSocket transport with configurable path and headers, TLS and UDP options, and Clash-compatible configuration parsing.
 - Add native VLESS REALITY with X25519 / X25519MLKEM768 key exchange, authenticated certificate verification, and Vision support. Use a revision-pinned rustls fork instead of vendoring TLS sources.
 - Add an optional userspace Mimic transport for Hysteria2 on Linux and macOS, including configurable padding, MTU, interface selection, and automatic network cleanup. See [the Mimic guide](docs/mimic.md) for setup, system requirements, interoperability probes, and the upstream passive-handshake limitation.
@@ -19,6 +21,7 @@
 
 ### Fixed
 
+- Size Hysteria2 UDP fragments against the QUIC datagram limit, reassemble fragmented replies and wake the QUIC driver when Salamander packets arrive.
 - Keep probe results and automatic selection independent for nodes sharing an address, and discard histories and in-flight results for removed or changed node configurations.
 - Keep Hysteria2 HTTP/3 critical streams alive after authentication and correct the UDP datagram header encoding.
 - Ignore Linux virtual TUN link/address events when monitoring network changes so that creating a Mimic interface does not reset existing proxy connections.

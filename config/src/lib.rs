@@ -6,12 +6,12 @@ pub use server_config::{
     DnsServerAddr, Obfs, RealityOptions, ServerConfig, ServerProtocol, VMessSecurity, VlessFlow,
     WebSocketOptions,
 };
-pub use socks5_client::Address;
+pub use socks5_client::{Address, wildcard_for};
 pub use tcp_connection::ObfsMode;
 
 use rule::ProxyRules;
 use serde::Deserialize;
-use smoltcp::wire::Ipv4Cidr;
+use smoltcp::wire::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use std::collections::HashSet;
 use std::fmt::{Debug, Display};
 use std::fs::File;
@@ -83,6 +83,8 @@ pub struct Config {
     pub verbose: bool,
     #[serde(with = "ipv4_cidr")]
     pub tun_cidr: Ipv4Cidr,
+    #[serde(default, deserialize_with = "deserialize_tun_ipv6")]
+    pub tun_ipv6: Option<Ipv6Cidr>,
     // linux only, for macos, it's always 1
     #[serde(default = "default_queue_number")]
     pub queue_number: usize,
@@ -129,6 +131,7 @@ impl Debug for Config {
             .field("tun_ip", &self.tun_ip)
             .field("verbose", &self.verbose)
             .field("tun_cidr", &self.tun_cidr)
+            .field("tun_ipv6", &self.tun_ipv6)
             .field("rules", &self.rules)
             .field("dns_listens", &self.dns_listens)
             .field("gateway_mode", &self.gateway_mode)
@@ -158,7 +161,7 @@ impl PingURL {
     }
 
     pub fn address(&self) -> Address {
-        Address::DomainNameAddress(self.host.clone(), self.port)
+        Address::from((self.host.clone(), self.port))
     }
 
     pub fn host(&self) -> &str {
@@ -176,7 +179,7 @@ impl PingURL {
 
 impl Display for PingURL {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.host, self.port)
+        write!(f, "{}", self.address())
     }
 }
 
@@ -277,25 +280,42 @@ mod rules {
         D: Deserializer<'de>,
     {
         let rules: Vec<String> = Vec::deserialize(deserializer)?;
-        let rs: Vec<Rule> = rules
-            .into_iter()
-            .map(|s| Rule::from_str(&s).unwrap())
-            .collect();
+        let rs = rules
+            .iter()
+            .map(|s| Rule::from_str(s))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::de::Error::custom)?;
         Ok(ProxyRules::new(rs, None))
     }
 }
 
 fn parse_cidr(s: &str) -> Result<Ipv4Cidr, &str> {
-    let segments = s.split('/').collect::<Vec<&str>>();
-    if segments.len() != 2 {
-        return Err("invalid cidr: {}");
+    s.parse::<Ipv4Cidr>()
+        .map(|cidr| cidr.network())
+        .map_err(|_| "invalid IPv4 CIDR")
+}
+
+fn deserialize_tun_ipv6<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Ipv6Cidr>, D::Error> {
+    use serde::de::Error;
+    let Some(value) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let cidr: Ipv6Cidr = value
+        .parse()
+        .map_err(|_| Error::custom("expected tun_ipv6 address/prefix"))?;
+    let address = cidr.address();
+    if !(1..=96).contains(&cidr.prefix_len())
+        || address.is_unspecified()
+        || address.is_multicast()
+        || address.is_loopback()
+    {
+        return Err(Error::custom(
+            "tun_ipv6 requires a unicast address and prefix length 1..=96",
+        ));
     }
-    let addr = segments[0];
-    let len = segments[1];
-    let addr: Ipv4Addr = addr.parse().unwrap();
-    let prefix = len.parse().unwrap();
-    let cidr = Ipv4Cidr::new(addr, prefix);
-    Ok(cidr.network())
+    Ok(Some(cidr))
 }
 
 impl Config {
@@ -305,8 +325,22 @@ impl Config {
     }
 
     pub fn from_reader<R: Read>(reader: R) -> io::Result<Self> {
-        let mut conf: Config =
-            serde_yaml::from_reader(reader).expect("serde yaml deserialize error");
+        let mut conf: Config = serde_yaml::from_reader(reader)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        if let Some(v6) = conf.tun_ipv6
+            && v6.address().to_bits() as u32 >= conf.dns_start_ip.to_bits()
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "tun_ipv6 low 32 bits must be below dns_start_ip to reserve the TUN address",
+            ));
+        }
+        if conf.redir_mode && !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "redir_mode requires Linux",
+            ));
+        }
         if conf.servers.is_empty() && conf.remote_config_urls.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -344,10 +378,8 @@ impl Config {
         for server in self.servers.iter() {
             let rule = match server.addr() {
                 Address::SocketAddress(addr) => {
-                    let Ok(cidr) = Ipv4Cidr::from_str(&format!("{}/32", addr.ip())) else {
-                        tracing::error!("invalid cidr: {}", addr);
-                        continue;
-                    };
+                    let prefix = if addr.is_ipv4() { 32 } else { 128 };
+                    let cidr = IpCidr::new(addr.ip().into(), prefix);
                     Rule::IpCidr(cidr, rule::Action::Direct)
                 }
                 Address::DomainNameAddress(domain, _) => {
@@ -664,6 +696,7 @@ mod tests {
             tun_name: "utun4".to_string(),
             tun_ip: "11.0.0.1".parse().unwrap(),
             verbose: false,
+            tun_ipv6: None,
             tun_cidr: Ipv4Cidr::new("11.0.0.0".parse().unwrap(), 16),
             queue_number: 1,
             threads_per_queue: 1,
@@ -688,6 +721,51 @@ mod tests {
     fn test_parse_duration() {
         assert_eq!(parse_duration("10s"), Ok(Duration::from_secs(10)));
         assert_eq!(parse_duration("8ms"), Ok(Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn ipv6_config_and_proxy_addresses() {
+        let base = "dns_start_ip: 11.0.0.10\ntun_bypass_direct: true\ntun_ip: 11.0.0.1\ntun_cidr: 11.0.0.0/16\nrules: []\nping_urls: []\nmax_connect_errors: 1\n";
+        assert!(
+            serde_yaml::from_str::<Config>(base)
+                .unwrap()
+                .tun_ipv6
+                .is_none()
+        );
+        for bad in [
+            "::/96",
+            "ff00::1/64",
+            "fd12::1/97",
+            "fd12::1/129",
+            "11.0.0.1/24",
+            "bad",
+        ] {
+            assert!(serde_yaml::from_str::<Config>(&format!("{base}tun_ipv6: '{bad}'")).is_err());
+        }
+        let mut conf: Config = serde_yaml::from_str(&format!(
+            r#"{base}
+tun_ipv6: 'fd12:3456::1/96'
+dns_servers: ['[2001:db8::53]:53', 'tcp://[2001:db8::54]:53']
+servers:
+  - {{name: native, protocol: socks5, addr: '[2001:db8::1]:1080'}}
+  - {{name: clash, type: socks5, server: '2001:db8::2', port: 1081}}
+"#
+        ))
+        .unwrap();
+        assert_eq!(conf.tun_ipv6.unwrap().address().to_string(), "fd12:3456::1");
+        assert_eq!(conf.servers[0].addr().to_string(), "[2001:db8::1]:1080");
+        assert_eq!(conf.servers[1].addr().to_string(), "[2001:db8::2]:1081");
+        conf.add_proxy_servers_to_direct_rules();
+        assert_eq!(
+            conf.rules
+                .action_for_domain(None, Some("2001:db8::2".parse().unwrap())),
+            Some(rule::Action::Direct)
+        );
+        assert_eq!(
+            conf.rules
+                .action_for_domain(None, Some("2001:db8::3".parse().unwrap())),
+            None
+        );
     }
 
     #[test]

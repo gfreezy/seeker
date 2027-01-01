@@ -369,7 +369,14 @@ impl From<SocketAddr> for Address {
 
 impl From<(String, u16)> for Address {
     fn from((dn, port): (String, u16)) -> Address {
-        Address::DomainNameAddress(dn, port)
+        let host = dn
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&dn);
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => Address::SocketAddress(SocketAddr::new(ip, port)),
+            Err(_) => Address::DomainNameAddress(dn, port),
+        }
     }
 }
 
@@ -381,24 +388,36 @@ impl FromStr for Address {
     type Err = AddressError;
 
     fn from_str(s: &str) -> Result<Address, AddressError> {
-        match s.parse::<SocketAddr>() {
-            Ok(addr) => Ok(Address::SocketAddress(addr)),
-            Err(..) => {
-                let mut sp = s.split(':');
-                match (sp.next(), sp.next()) {
-                    (Some(dn), Some(port)) => match port.parse::<u16>() {
-                        Ok(port) => Ok(Address::DomainNameAddress(dn.to_owned(), port)),
-                        Err(..) => Err(AddressError),
-                    },
-                    (Some(dn), None) => {
-                        // Assume it is 80 (http's default port)
-                        Ok(Address::DomainNameAddress(dn.to_owned(), 80))
-                    }
-                    _ => Err(AddressError),
-                }
-            }
+        if let Ok(addr) = s.parse::<SocketAddr>() {
+            return Ok(addr.into());
         }
+        let literal = s
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(s);
+        if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, 80).into());
+        }
+        let (host, port) = match s.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| AddressError)?),
+            None => (s, 80),
+        };
+        if host.is_empty() || host.contains([':', '[', ']']) {
+            return Err(AddressError);
+        }
+        Ok(Address::from((host.to_owned(), port)))
     }
+}
+
+#[test]
+fn ipv6_addresses_preserve_all_segments() {
+    let raw = "2001:db8:1:2:3:4:5:6";
+    let expected: Address = format!("[{raw}]:443").parse().unwrap();
+    assert_eq!(Address::from((raw.to_owned(), 443)), expected);
+    assert_eq!(expected.to_string(), "[2001:db8:1:2:3:4:5:6]:443");
+    assert_eq!("::1".parse::<Address>().unwrap().to_string(), "[::1]:80");
+    assert_eq!("[::1]".parse::<Address>().unwrap().to_string(), "[::1]:80");
+    assert!("host:80:90".parse::<Address>().is_err());
 }
 
 fn write_ipv4_address<B: BufMut>(addr: &SocketAddrV4, buf: &mut B) {

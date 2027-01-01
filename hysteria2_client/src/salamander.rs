@@ -48,7 +48,7 @@ pub(crate) fn decode(data: &[u8], password: &[u8]) -> Option<Vec<u8>> {
 /// Salamander obfuscation wrapper around a UDP socket.
 /// Intercepts raw QUIC packets and applies BLAKE2b-256 XOR obfuscation.
 pub struct SalamanderSocket {
-    inner: std::net::UdpSocket,
+    inner: std::sync::Arc<tokio::net::UdpSocket>,
     password: Vec<u8>,
 }
 
@@ -56,7 +56,7 @@ impl SalamanderSocket {
     pub fn new(inner: std::net::UdpSocket, password: &str) -> io::Result<Self> {
         inner.set_nonblocking(true)?;
         Ok(Self {
-            inner,
+            inner: std::sync::Arc::new(tokio::net::UdpSocket::from_std(inner)?),
             password: password.as_bytes().to_vec(),
         })
     }
@@ -82,18 +82,15 @@ impl std::fmt::Debug for SalamanderSocket {
 
 impl AsyncUdpSocket for SalamanderSocket {
     fn create_io_poller(self: std::sync::Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
-        // Create a tokio UdpSocket wrapper for polling
-        let socket = self.inner.try_clone().expect("failed to clone socket");
-        let tokio_socket =
-            tokio::net::UdpSocket::from_std(socket).expect("failed to create tokio socket");
-        let arc_socket = std::sync::Arc::new(tokio_socket);
-        Box::pin(SalamanderPoller { socket: arc_socket })
+        Box::pin(SalamanderPoller {
+            socket: self.inner.clone(),
+        })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
         let obfuscated = self.obfuscate(transmit.contents);
         self.inner
-            .send_to(&obfuscated, transmit.destination)
+            .try_send_to(&obfuscated, transmit.destination)
             .map(|_| ())
     }
 
@@ -103,30 +100,26 @@ impl AsyncUdpSocket for SalamanderSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        // Use mio-style nonblocking recv
-        let mut temp_buf = vec![0u8; 65536];
-        match self.inner.recv_from(&mut temp_buf) {
-            Ok((n, src)) => {
-                let data = &temp_buf[..n];
-                if let Some(deobfuscated) = self.deobfuscate(data) {
-                    let copy_len = deobfuscated.len().min(bufs[0].len());
-                    bufs[0][..copy_len].copy_from_slice(&deobfuscated[..copy_len]);
-                    meta[0] = quinn::udp::RecvMeta {
-                        addr: src,
-                        len: copy_len,
-                        stride: copy_len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    Poll::Ready(Ok(1))
-                } else {
-                    // Invalid packet, try again
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
+        // Register the QUIC driver's read waker on the same socket we poll.
+        let mut packet = [0u8; 65536];
+        loop {
+            let mut buf = tokio::io::ReadBuf::new(&mut packet);
+            let src = std::task::ready!(self.inner.poll_recv_from(cx, &mut buf))?;
+            let Some(data) = self.deobfuscate(buf.filled()) else {
+                continue;
+            };
+            if data.is_empty() || data.len() > bufs[0].len() {
+                continue;
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
-            Err(e) => Poll::Ready(Err(e)),
+            bufs[0][..data.len()].copy_from_slice(&data);
+            meta[0] = quinn::udp::RecvMeta {
+                addr: src,
+                len: data.len(),
+                stride: data.len(),
+                ecn: None,
+                dst_ip: None,
+            };
+            return Poll::Ready(Ok(1));
         }
     }
 
@@ -163,8 +156,8 @@ impl quinn::UdpPoller for SalamanderPoller {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_obfuscate_deobfuscate() {
+    #[tokio::test]
+    async fn test_obfuscate_deobfuscate() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "test-password").unwrap();
         let data = b"hello world";
@@ -174,8 +167,8 @@ mod tests {
         assert_eq!(&deobfuscated, data);
     }
 
-    #[test]
-    fn test_obfuscate_produces_salt_prefix() {
+    #[tokio::test]
+    async fn test_obfuscate_produces_salt_prefix() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "password").unwrap();
         let data = b"test";
@@ -184,8 +177,8 @@ mod tests {
         assert_eq!(obfuscated.len(), SALT_LEN + data.len());
     }
 
-    #[test]
-    fn test_obfuscate_different_each_time() {
+    #[tokio::test]
+    async fn test_obfuscate_different_each_time() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "password").unwrap();
         let data = b"same data";
@@ -198,8 +191,8 @@ mod tests {
         assert_eq!(s.deobfuscate(&obfuscated2).unwrap(), data);
     }
 
-    #[test]
-    fn test_deobfuscate_wrong_password() {
+    #[tokio::test]
+    async fn test_deobfuscate_wrong_password() {
         let socket1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s1 = SalamanderSocket::new(socket1, "password-1").unwrap();
         let socket2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -212,8 +205,8 @@ mod tests {
         assert_ne!(&wrong[..], data);
     }
 
-    #[test]
-    fn test_deobfuscate_too_short() {
+    #[tokio::test]
+    async fn test_deobfuscate_too_short() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "password").unwrap();
         // Data shorter than salt length should return None
@@ -221,8 +214,8 @@ mod tests {
         assert!(s.deobfuscate(&[]).is_none());
     }
 
-    #[test]
-    fn test_obfuscate_empty_data() {
+    #[tokio::test]
+    async fn test_obfuscate_empty_data() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "password").unwrap();
         let data = b"";
@@ -232,8 +225,8 @@ mod tests {
         assert!(deobfuscated.is_empty());
     }
 
-    #[test]
-    fn test_obfuscate_large_data() {
+    #[tokio::test]
+    async fn test_obfuscate_large_data() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SalamanderSocket::new(socket, "password").unwrap();
         // Payload larger than HASH_LEN to test key cycling
