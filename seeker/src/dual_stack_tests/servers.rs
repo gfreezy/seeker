@@ -52,9 +52,13 @@ fn xray(protocol: &str, endpoint: SocketAddr) -> Vec<u8> {
         stream["tlsSettings"] = json!({"certificates":[{"certificateFile":CERT,"keyFile":KEY}]});
     }
     inbound["streamSettings"] = stream;
-    json!({"inbounds":[inbound],"outbounds":[{"protocol":"freedom"}]})
-        .to_string()
-        .into_bytes()
+    json!({
+        "log": {"loglevel":"debug"},
+        "inbounds":[inbound],
+        "outbounds":[{"protocol":"freedom"}]
+    })
+    .to_string()
+    .into_bytes()
 }
 
 pub fn client(protocol: &str, server: SocketAddr) -> ServerConfig {
@@ -155,7 +159,7 @@ pub async fn start(protocol: &str, server: SocketAddr) -> ContainerAsync<Generic
         "hy2" | "salamander" => hy2_image(server, protocol == "salamander"),
         _ => {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            GenericImage::new("ghcr.io/xtls/xray-core", "latest")
+            GenericImage::new("ghcr.io/xtls/xray-core", "26.3.27")
                 .with_network("host")
                 .with_copy_to(CERT, cert.cert.pem().into_bytes())
                 .with_copy_to(KEY, cert.key_pair.serialize_pem().into_bytes())

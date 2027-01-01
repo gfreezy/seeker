@@ -49,7 +49,7 @@ fn start_socks5_server(port: u16) -> Container<GenericImage> {
                 "settings":{{"udp":true,"ip":"127.0.0.1"}}}}],"outbounds":[{{"protocol":"freedom"}}]
         }}"#
     );
-    GenericImage::new("ghcr.io/xtls/xray-core", "latest")
+    GenericImage::new("ghcr.io/xtls/xray-core", "26.3.27")
         .with_wait_for(WaitFor::message_on_stdout("started"))
         .with_startup_timeout(Duration::from_secs(30))
         .with_network("host")

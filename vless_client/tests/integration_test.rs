@@ -127,7 +127,7 @@ fn start_vless_vision_server(port: u16) -> Container<GenericImage> {
     let (cert_pem, key_pem) = generate_self_signed_cert();
     let config_json = server_config_json_vision(port);
 
-    GenericImage::new("ghcr.io/xtls/xray-core", "latest")
+    GenericImage::new("ghcr.io/xtls/xray-core", "26.3.27")
         .with_wait_for(WaitFor::message_on_stdout("started"))
         .with_startup_timeout(Duration::from_secs(30))
         .with_network("host")
@@ -152,7 +152,7 @@ fn start_vless_server(port: u16) -> Container<GenericImage> {
     let (cert_pem, key_pem) = generate_self_signed_cert();
     let config_json = server_config_json(port);
 
-    GenericImage::new("ghcr.io/xtls/xray-core", "latest")
+    GenericImage::new("ghcr.io/xtls/xray-core", "26.3.27")
         .with_wait_for(WaitFor::message_on_stdout("started"))
         .with_startup_timeout(Duration::from_secs(30))
         .with_network("host")

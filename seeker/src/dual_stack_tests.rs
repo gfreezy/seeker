@@ -91,6 +91,16 @@ async fn udp_roundtrip(config: &ServerConfig, dns: &DnsClient, ip: IpAddr) -> st
     Ok(())
 }
 
+async fn check_hop(
+    transport: &str,
+    roundtrip: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), String> {
+    timeout(DEADLINE, roundtrip)
+        .await
+        .map_err(|_| format!("{transport} timeout"))?
+        .map_err(|e| format!("{transport}: {e}"))
+}
+
 async fn check(protocol: &str, listen: IpAddr) {
     store::Store::setup_global_for_test();
     let dns = DnsClient::new(&[], Duration::from_secs(1)).await;
@@ -120,17 +130,21 @@ async fn check(protocol: &str, listen: IpAddr) {
     };
     for dest in [V4, V6] {
         let label = format!("{protocol} node={server} target={dest}");
-        timeout(DEADLINE, tcp_roundtrip(&config, &dns, dest))
-            .await
-            .unwrap_or_else(|_| panic!("{label} TCP timeout"))
-            .unwrap_or_else(|e| panic!("{label} TCP: {e}"));
-        println!("PASS TCP {label}");
-        if supports_udp {
-            timeout(DEADLINE, udp_roundtrip(&config, &dns, dest))
-                .await
-                .unwrap_or_else(|_| panic!("{label} UDP timeout"))
-                .unwrap_or_else(|e| panic!("{label} UDP: {e}"));
-            println!("PASS UDP {label}");
+        let roundtrip = async {
+            check_hop("TCP", tcp_roundtrip(&config, &dns, dest)).await?;
+            if supports_udp {
+                check_hop("UDP", udp_roundtrip(&config, &dns, dest)).await?;
+            }
+            Ok::<_, String>(())
+        };
+        if let Err(error) = roundtrip.await {
+            let stdout = fixture.stdout_to_vec().await.unwrap_or_default();
+            let stderr = fixture.stderr_to_vec().await.unwrap_or_default();
+            panic!(
+                "{label} {error}\n{}\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
         }
     }
     if config.protocol() == ServerProtocol::Hysteria2 {
